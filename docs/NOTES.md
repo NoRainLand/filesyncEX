@@ -492,3 +492,36 @@ t=3145  uploads=[]                             msgs=[...,"upload-<id>"]     ← 
   叠加静态资源未内嵌与 +36 MB 体积，迁移目前是净亏。
 - 何时值得再看：① 上游修掉「PE 元数据注入破坏 payload」；② `assets`/`hakobu` 字段在**已发布版本**里真正生效（可用 `hakobu inspect` 一行验证：`Files` 数应远大于 2）；
   ③ 那时只需改 `package.json` 的 `pkg` → `hakobu` 字段（我们已确认 `SqliteStore` 注入与 node:sqlite 这两块地基就绪）。
+
+
+## 6. Bun 1.5.0 与 pkg 体积对比（2026-12-19）
+
+为验证 Bun 是否能替代当前的 pkg 打包链路，使用同一份 filesyncEX 6.7.1 源码、同一套网页静态资源、字体、图标和后台 Worker，在 Windows x64 上进行了对比。Bun 版本取 npm latest 与 GitHub Releases 最新稳定版，均为 **1.5.0**。
+
+| 方案 | 产物大小 | 运行结果 |
+|---|---:|---|
+| @yao-pkg/pkg + Node 24 + Brotli | **99.24 MiB** | 正常 |
+| Bun 1.5.0 --compile --minify | 167.63 MiB | 正常 |
+| Bun 1.5.0 --compile --minify --trim | 102.34 MiB | 正常 |
+| Bun 1.5.0 --trim-locales | 102.34 MiB | 正常 |
+| Bun 静态资源 Brotli 预压缩 + --trim | 100.30 MiB | Worker 路径不兼容，未作为有效产物 |
+
+Bun --trim 比当前 pkg 大约 3.10 MiB，普通编译版本大约大 68.39 MiB。当前 pkg 仍然更小，且现有打包链路不需要为 Bun 单独维护资源路由和 Worker 启动方式。
+
+### 功能验证
+
+Bun --trim 产物已实际启动并验证以下功能。
+
+- /api/health 返回 6.7.1
+- 首页和 13 个网页静态资源返回正常
+- 内置 node:sqlite 创建数据库并读写正常
+- WAV 上传成功，波形接口返回 96 个采样点
+- 数据备份返回有效 ZIP
+- 管理端关闭接口正常
+- Windows PE 版本信息为 6.7.1.0
+
+Bun 普通 --compile 和 --trim 均能运行服务。将 Worker 和静态资源预压缩后，产物约 100.30 MiB，但 Worker 在 Bun 编译产物中需要可识别的 Worker URL，测试出现 ERR_WORKER_PATH，因此没有纳入有效方案。
+
+### 结论
+
+本次测试不迁移打包器，继续使用 pkg。Bun 1.5.0 的 --trim 已经接近 pkg 的体积，但仍然更大，并且 Worker、资源内嵌和打包参数需要额外维护。后续只有在 Bun 的 Worker 路径兼容性改善或产物体积明显低于 pkg 时再重新评估。
