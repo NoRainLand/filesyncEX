@@ -1,6 +1,6 @@
 {
   "name": "@filesyncex/core",
-  "version": "6.6.3",
+  "version": "6.7.0",
   "private": true,
   "license": "GPL-2.0-or-later",
   "type": "module",
@@ -16,8 +16,7 @@
     "build": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@filesyncex/protocol": "workspace:*",
-    "better-sqlite3": "^11.3.0"
+    "@filesyncex/protocol": "workspace:*"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.11",

@@ -12,12 +12,12 @@
     <style>
       @font-face {
         font-family: "JetBrains Mono NL Medium";
-        src: url("./fonts/JetBrainsMonoNL-Medium.woff2") format("woff2");
+        src: url("/fonts/JetBrainsMonoNL-Medium.woff2") format("woff2");
         font-display: swap;
       }
       @font-face {
         font-family: "Source Han Serif CN Medium";
-        src: url("./fonts/SourceHanSerifCN-Medium.woff2") format("woff2");
+        src: url("/fonts/SourceHanSerifCN-Medium.woff2") format("woff2");
         font-display: swap;
       }
       :root {
@@ -39,8 +39,15 @@
         --radius: 10px;
         --frost-bg: rgba(255, 255, 255, 0.8);
         --frost-line: rgba(255, 255, 255, 0.5);
-        --mono: "JetBrains Mono NL Medium", "Source Han Serif CN Medium", Consolas, "Courier New", monospace;
+        --code-font: "JetBrains Mono NL Medium", var(--mono);
+        --mono: Consolas, "Source Han Serif CN Medium", "Courier New", monospace;
         --serif: "Source Han Serif CN Medium", "Noto Serif SC", serif;
+      }
+      @media (max-width: 640px), (pointer: coarse) {
+        :root {
+          --mono: "JetBrains Mono NL Medium", "Source Han Serif CN Medium", Consolas, "Courier New", monospace;
+          --code-font: var(--mono);
+        }
       }
       html[data-theme="dark"] {
         --primary: #047878;
@@ -98,6 +105,10 @@
       * {
         box-sizing: border-box;
       }
+      .manual-copy { width: min(80vw, 440px); background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 14px; }
+      .manual-copy::backdrop { background: var(--frost-bg); backdrop-filter: blur(5px); }
+      .manual-copy textarea { display: block; width: 100%; box-sizing: border-box; height: 28vh; margin: 14px 0; padding: 10px; font-size: 16px; }
+      .manual-copy button { float: right; background: var(--primary); color: white; padding: 10px 20px; border: 0; border-radius: 8px; }
     </style>
   </head>
   <body>

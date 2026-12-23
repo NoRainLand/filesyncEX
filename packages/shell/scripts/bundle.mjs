@@ -40,9 +40,10 @@ const args = [
   "--bundle",
   "--platform=node",
   "--format=cjs",
-  "--target=node18",
+  "--target=node24",
   `--outfile=${path.relative(shellDir, outFile)}`,
   "--external:better-sqlite3",
+  "--define:import.meta.url=undefined",
   // 参数数组直传，引号原样保留 → esbuild 拿到的是合法 JSON 字符串字面量
   `--define:__APP_VERSION__=${JSON.stringify(version)}`,
   "--log-level=warning",
@@ -61,3 +62,10 @@ if (!bundled.includes(`"${version}"`)) {
   process.exit(1);
 }
 console.log(`   ✔ 已内联版本号 ${version}（bundle.cjs ${(bundled.length / 1024).toFixed(0)}KB）`);
+
+for (const name of ["audio", "snapshot"]) {
+  const result = spawnSync(esbuild.cmd, [...esbuild.args, `../server/src/${name}.worker.ts`,
+    "--bundle", "--platform=node", "--format=cjs", "--target=node24", "--minify",
+    `--outfile=dist/${name}.worker.cjs`, "--log-level=warning"], { cwd: shellDir, stdio: "inherit" });
+  if (result.status !== 0) process.exit(result.status ?? 1);
+}

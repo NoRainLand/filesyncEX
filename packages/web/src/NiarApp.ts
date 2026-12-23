@@ -94,7 +94,8 @@ export class NiarApp {
      * 2. 打包当前所有数据（消息数据库 + 全部文件）为 zip，以日期命名并下载。
      */
     public static async exportData(): Promise<Record<string, unknown>> {
-        return NiarApp.downloadBlob("/api/data/export", "filesyncEX-backup.zip");
+        const { exportData } = await import("./controllers/backup.js");
+        return exportData();
     }
 
     /**

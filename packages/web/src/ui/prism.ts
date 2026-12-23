@@ -27,9 +27,17 @@ const PRISM_LANG: Record<string, string> = {
 };
 
 /** Prism 高亮：无对应语法时原样转义返回 */
+const highlights = new Map<string, string>();
 export function highlightCode(code: string, lang: string): string {
   const pl = PRISM_LANG[lang] || "typescript";
   const grammar = Prism.languages[pl];
   if (!grammar) return esc(code);
-  return Prism.highlight(code, grammar, pl);
+  if (code.length > 65536) return Prism.highlight(code, grammar, pl);
+  const key = pl + ":" + code;
+  const cached = highlights.get(key);
+  if (cached !== undefined) return cached;
+  const result = Prism.highlight(code, grammar, pl);
+  if (highlights.size >= 32) highlights.delete(highlights.keys().next().value!);
+  highlights.set(key, result);
+  return result;
 }

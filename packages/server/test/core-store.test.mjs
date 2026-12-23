@@ -135,3 +135,74 @@ describe("SyncEngine 消息与附件引用", () => {
     expect(gcKeys).toContain("k3");
   });
 });
+
+describe("共享文件与历史记录", () => {
+  for (const backend of ["sqlite", "memory"]) {
+    it(backend + " 重复删除只释放一次，按时间取最新消息", async () => {
+      const store = backend === "sqlite" ? new SqliteStore(openRawDb(":memory:")) : new MemoryStore();
+      const engine = new SyncEngine(store);
+      try {
+        for (const id of ["first", "second"]) {
+          const item = msg(id, "shared");
+          item.ts = 1;
+          item.file.cover = "/api/file/shared_cover.jpg";
+          await store.createFile("shared", item.file);
+          await store.createFile("shared_cover.jpg", { name: "cover", key: "shared_cover.jpg", size: 2 });
+          await engine.addMessage(item);
+          await store.addFileRef("shared", id);
+          await store.addFileRef("shared_cover.jpg", id);
+        }
+        expect((await engine.listMessages(1))[0].id).toBe("second");
+        await Promise.all([engine.removeMessage("second"), engine.removeMessage("second")]);
+        expect(await store.getFile("shared")).toBeTruthy();
+        expect(await store.getFile("shared_cover.jpg")).toBeTruthy();
+        await engine.removeMessage("first");
+        expect(await store.getFile("shared")).toBeUndefined();
+        expect(await store.getFile("shared_cover.jpg")).toBeUndefined();
+      } finally {
+        await engine.close();
+      }
+    });
+  }
+});
+
+describe("附件提交和保留策略", () => {
+  it("提交失败后回滚消息、文件和引用，保留会话供重试", async () => {
+    const db = openRawDb(":memory:");
+    const store = new SqliteStore(db);
+    const engine = new SyncEngine(store);
+    const item = msg("retry", "attachment");
+    try {
+      await store.createUpload({ uploadId: "u", name: "a.png", size: 10, chunkSize: 10, chunkCount: 1, createdAt: Date.now() });
+      await store.addUploadChunk("u", 0);
+      db.exec("CREATE TRIGGER fail_commit BEFORE INSERT ON completed_uploads BEGIN SELECT RAISE(ABORT, 'test rollback'); END");
+      let failed = false;
+      try { await engine.addMessage(item, "u"); } catch { failed = true; }
+      expect(failed).toBe(true);
+      expect(await store.getMessage(item.id)).toBeUndefined();
+      expect(await store.getFile(item.file.key)).toBeUndefined();
+      expect(await store.listUploadChunks("u")).toEqual([0]);
+      db.exec("DROP TRIGGER fail_commit");
+      await engine.addMessage(item, "u");
+      expect(store.completedMessage("u").id).toBe(item.id);
+      expect(await store.getUpload("u")).toBeUndefined();
+      expect(db.prepare("SELECT refs FROM files").get().refs).toBe(1);
+    } finally { await engine.close(); }
+  });
+
+  for (const backend of ["sqlite", "memory"]) {
+    it(backend + " 容量紧张时保护共享文件，释放最后的引用后才允许清理", async () => {
+      const store = backend === "sqlite" ? new SqliteStore(openRawDb(":memory:")) : new MemoryStore();
+      const engine = new SyncEngine(store, { historyLimit: 1 });
+      try {
+        await engine.addMessage(msg("m1", "shared"));
+        await engine.addMessage(msg("m2", "shared"));
+        expect(store.takeOrphans(0, 1, new Set())).toEqual([]);
+        await engine.addMessage(msg("m3", "active"));
+        expect(store.takeOrphans(0, 1, new Set(["shared"]))).toEqual([]);
+        expect(store.takeOrphans(0, 1, new Set())).toEqual(["shared"]);
+        expect(await store.getFile("active")).toBeTruthy();
+      } finally { await engine.close(); }
+    });
+  }
+});

@@ -1,5 +1,5 @@
 import type { FileMetaT, MsgDataT } from "@filesyncex/protocol";
-import { nameSizeKey, type Store, type UploadSession } from "./Store.js";
+import { fileKeys, nameSizeKey, type Store, type UploadSession } from "./Store.js";
 
 type DB = import("better-sqlite3").Database;
 
@@ -25,18 +25,27 @@ export interface SqliteLike {
 /** 设置 pragma：better-sqlite3 有 pragma()，bun:sqlite 需要 `db.run("PRAGMA …")` */
 function pragma(db: SqliteLike, stmt: string): void {
   if (typeof db.pragma === "function") db.pragma(stmt);
-  else if (typeof db.run === "function") db.run(`PRAGMA ${stmt}`);
+  else db.exec(`PRAGMA ${stmt}`);
 }
 
-/** 事务：优先用驱动的 transaction()；没有（如 bun:sqlite）就退化为直接执行（单连接同步场景语义等价） */
+/** node:sqlite / bun:sqlite 没有 transaction 包装器，显式提交或回滚。 */
 function withTransaction<T>(db: SqliteLike, fn: () => T): T {
-  if (typeof db.transaction === "function") return db.transaction(fn)();
-  return fn();
+  if (db.transaction) return db.transaction(fn)();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn();
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 /** uploads 表行（snake_case） */
 interface UploadRow {
   upload_id: string;
+  extra: string | null;
   name: string;
   size: number;
   mime: string | null;
@@ -51,6 +60,7 @@ interface UploadRow {
 /** uploads 行 → UploadSession（SqliteStore 内共用） */
 function rowToSession(r: UploadRow): UploadSession {
   return {
+    ...(r.extra ? JSON.parse(r.extra) : {}),
     uploadId: r.upload_id,
     name: r.name,
     size: r.size,
@@ -65,7 +75,7 @@ function rowToSession(r: UploadRow): UploadSession {
 }
 
 /**
- * SQLite 版 Store（better-sqlite3）。
+ * SQLite 版 Store。
  * 表：
  *  - messages(id PK, data TEXT json, ts INTEGER)  消息
  *  - uploads(upload_id PK, name, size, mime, sha256, chunk_size, chunk_count, created_at)
@@ -73,7 +83,7 @@ function rowToSession(r: UploadRow): UploadSession {
  *  - files(key PK, data TEXT json, sha256, refs INTEGER)  文件索引（秒传用 sha256；refs=文件被消息引用的次数）
  */
 export class SqliteStore implements Store {
-  /** 实际数据库句柄（better-sqlite3 或 bun:sqlite，见 SqliteLike） */
+  /** 实际数据库句柄（node:sqlite、better-sqlite3 或 bun:sqlite，见 SqliteLike） */
   private db: SqliteLike;
 
   constructor(db: DB | SqliteLike) {
@@ -81,6 +91,8 @@ export class SqliteStore implements Store {
     // 兼容两种运行时：better-sqlite3 的 `db.pragma("journal_mode = WAL")` 与 bun:sqlite 的 `db.run("PRAGMA …")`
     pragma(db, "journal_mode = WAL");
     db.exec(`
+      CREATE TABLE IF NOT EXISTS sync_generation(id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+      INSERT OR IGNORE INTO sync_generation VALUES (1, lower(hex(randomblob(16))));
       CREATE TABLE IF NOT EXISTS messages(
         id TEXT PRIMARY KEY,
         data TEXT NOT NULL,
@@ -116,11 +128,17 @@ export class SqliteStore implements Store {
         msg_id TEXT NOT NULL,
         PRIMARY KEY(key, msg_id)
       );
+      CREATE TABLE IF NOT EXISTS removed_messages(id TEXT PRIMARY KEY, at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS completed_uploads(upload_id TEXT PRIMARY KEY, data TEXT NOT NULL, at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_file_refs_msg ON file_refs(msg_id);
       CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts);
       CREATE INDEX IF NOT EXISTS idx_files_sha ON files(sha256);
     `);
     // 旧库迁移：补列（早期版本没有 refs / name_size / size —— 后两者用于「文件名+大小」秒传判定）
     for (const ddl of [
+      "ALTER TABLE uploads ADD COLUMN extra TEXT",
+      "ALTER TABLE chunks ADD COLUMN digest TEXT",
+      "ALTER TABLE files ADD COLUMN orphaned INTEGER",
       "ALTER TABLE files ADD COLUMN refs INTEGER NOT NULL DEFAULT 0",
       "ALTER TABLE files ADD COLUMN name_size TEXT",
       "ALTER TABLE files ADD COLUMN size INTEGER",
@@ -143,19 +161,132 @@ export class SqliteStore implements Store {
             size = COALESCE(size, json_extract(data, '$.size'))
         WHERE name_size IS NULL;
     `);
-    // 引用计数修复 + 一致性重建：
-    // 早期版本在 insert ... ON CONFLICT 时不增加 refs（同一文件重复上传 → refs 卡在 1），
-    // 删掉一条引用它的消息就会把其他消息仍在引用的文件物理删除。启动时按 messages 表全量重算
-    // file_refs（文件被哪些消息引用）与 refs（引用条数），把历史库一次性修正。
-    this.db.exec(`
-      INSERT OR IGNORE INTO file_refs(key, msg_id)
-        SELECT json_extract(data, '$.file.key'), id FROM messages
-          WHERE json_extract(data, '$.file.key') IS NOT NULL;
-      UPDATE files SET refs = (SELECT COUNT(*) FROM file_refs WHERE file_refs.key = files.key);
-    `);
+    // 重建旧库中遗留的引用，附件和封面都以仍存在的消息为准。
+    withTransaction(this.db, () => {
+      this.db.exec("DELETE FROM file_refs");
+      const insert = this.db.prepare("INSERT OR IGNORE INTO file_refs(key, msg_id) VALUES (?, ?)");
+      const rows = this.db.prepare("SELECT data FROM messages WHERE json_extract(data, '$.file') IS NOT NULL").all() as {data: string}[];
+      for (const row of rows) {
+        const msg = JSON.parse(row.data) as MsgDataT;
+        for (const key of fileKeys(msg)) insert.run(key, msg.id);
+      }
+      this.db.exec("UPDATE files SET refs = (SELECT COUNT(*) FROM file_refs WHERE file_refs.key = files.key)");
+      this.db.prepare("UPDATE files SET orphaned = CASE WHEN refs = 0 THEN COALESCE(orphaned, ?) END").run(Date.now());
+    });
+  }
+
+  private link(key: string, id: string): void {
+    this.db.prepare("INSERT OR IGNORE INTO file_refs(key, msg_id) VALUES (?, ?)").run(key, id);
+    this.db.prepare("UPDATE files SET refs = (SELECT COUNT(*) FROM file_refs WHERE key = ?), orphaned = NULL WHERE key = ?").run(key, key);
+  }
+
+  private register(msg: MsgDataT, cover?: FileMetaT): void {
+    for (const meta of [msg.file, cover]) {
+      if (meta?.key) this.indexFile(meta.key, meta);
+    }
+    for (const key of fileKeys(msg)) this.link(key, msg.id);
+  }
+
+  commitMessage(msg: MsgDataT, limit: number, uploadId?: string, cover?: FileMetaT): string[] {
+    return withTransaction(this.db, () => {
+      const data = JSON.stringify(msg);
+      this.db.prepare("INSERT INTO messages(id, data, ts) VALUES (?, ?, ?)").run(msg.id, data, msg.ts);
+      if (msg.file) this.register(msg, cover);
+      if (uploadId) {
+        this.db.prepare("INSERT INTO completed_uploads VALUES (?, ?, ?)").run(uploadId, data, Date.now());
+        this.clearSession(uploadId);
+      }
+      const excess = this.db.prepare("SELECT id FROM messages ORDER BY ts DESC, rowid DESC LIMIT -1 OFFSET ?").all(Math.max(0, limit)) as {id: string}[];
+      for (const { id } of excess) this.erase(id, true);
+      return excess.map(row => row.id);
+    });
+  }
+
+  attachCover(msg: MsgDataT, cover: FileMetaT): boolean {
+    return withTransaction(this.db, () => {
+      const result = this.db.prepare("UPDATE messages SET data = ? WHERE id = ? AND json_extract(data, '$.file.cover') IS NULL")
+        .run(JSON.stringify(msg), msg.id) as {changes: number};
+      if (!result.changes) return false;
+      this.register(msg, cover);
+      return true;
+    });
+  }
+
+  private erase(id: string, retain: boolean): string[] | undefined {
+    const removed = this.db.prepare("DELETE FROM messages WHERE id = ?").run(id) as {changes: number};
+    if (!removed.changes) return;
+    this.db.prepare("INSERT OR REPLACE INTO removed_messages VALUES (?, ?)").run(id, Date.now());
+    const refs = this.db.prepare("SELECT key FROM file_refs WHERE msg_id = ?").all(id) as {key: string}[];
+    this.db.prepare("DELETE FROM file_refs WHERE msg_id = ?").run(id);
+    const unused: string[] = [];
+    for (const {key} of refs) {
+      this.db.prepare("UPDATE files SET refs = MAX(0, refs - 1) WHERE key = ?").run(key);
+      if (retain) {
+        this.db.prepare("UPDATE files SET orphaned = ? WHERE key = ? AND refs = 0").run(Date.now(), key);
+      } else {
+        const result = this.db.prepare("DELETE FROM files WHERE key = ? AND refs = 0").run(key) as {changes: number};
+        if (result.changes) unused.push(key);
+      }
+    }
+    return unused;
+  }
+
+  deleteMessage(id: string): string[] | undefined {
+    return withTransaction(this.db, () => this.erase(id, false));
+  }
+
+  wasRemoved(id: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM removed_messages WHERE id = ?").get(id);
+  }
+
+  isReferenced(key: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM file_refs WHERE key = ? LIMIT 1").get(key);
+  }
+
+  takeOrphans(before: number, maxBytes: number, protectedKeys: Set<string>): string[] {
+    return withTransaction(this.db, () => {
+      const rows = this.db.prepare("SELECT key, size, orphaned FROM files WHERE refs = 0 AND orphaned IS NOT NULL ORDER BY orphaned").all() as {key: string; size: number; orphaned: number}[];
+      let total = maxBytes ? (this.db.prepare("SELECT SUM(size) AS bytes FROM files").get() as {bytes: number}).bytes : 0;
+      const removed: string[] = [];
+      for (const row of rows) {
+        if (row.orphaned > before && total <= maxBytes) break;
+        if (protectedKeys.has(row.key)) continue;
+        this.db.prepare("DELETE FROM files WHERE key = ?").run(row.key);
+        total -= row.size;
+        removed.push(row.key);
+      }
+      return removed;
+    });
+  }
+
+  completedMessage(id: string): MsgDataT | undefined {
+    const row = this.db.prepare("SELECT data FROM completed_uploads WHERE upload_id = ?").get(id) as {data: string} | undefined;
+    return row && JSON.parse(row.data);
+  }
+  expireCompleted(before: number): void {
+    this.db.prepare("DELETE FROM removed_messages WHERE at < ?").run(before);
+    this.db.prepare("DELETE FROM completed_uploads WHERE at < ?").run(before);
+  }
+  private sessionExtra(s: UploadSession): string {
+    const { coverKey, firstChunkSha256, lastModified } = s;
+    return JSON.stringify({ coverKey, firstChunkSha256, lastModified });
+  }
+  resumeUpload(s: UploadSession): void {
+    this.db.prepare("UPDATE uploads SET extra = ?, sha256 = ?, msg_id = ?, created_at = ? WHERE upload_id = ?")
+      .run(this.sessionExtra(s), s.sha256 ?? null, s.msgId ?? null, s.createdAt, s.uploadId);
   }
 
   async init(): Promise<void> {}
+
+  /** VACUUM INTO 在两种驱动下都会包含 WAL 中已提交的数据。 */
+  filename(): string {
+    const main = this.db.prepare("PRAGMA database_list").get() as { file: string };
+    return main.file;
+  }
+
+  snapshot(destination: string): void {
+    this.db.prepare("VACUUM INTO ?").run(destination);
+  }
 
   /* ----- 消息 ----- */
   async saveMessage(msg: MsgDataT): Promise<void> {
@@ -165,11 +296,12 @@ export class SqliteStore implements Store {
   }
   async listMessages(limit = 500): Promise<MsgDataT[]> {
     const rows = this.db
-      .prepare("SELECT data FROM messages ORDER BY ts ASC LIMIT ?")
-      .all(limit) as { data: string }[];
-    return rows.map((r) => JSON.parse(r.data) as MsgDataT);
+      .prepare("SELECT data FROM messages ORDER BY ts DESC, rowid DESC LIMIT ?")
+      .all(Math.max(0, limit)) as { data: string }[];
+    return rows.reverse().map((r) => JSON.parse(r.data) as MsgDataT);
   }
-  async getMessage(id: string): Promise<MsgDataT | undefined> {
+  async getMessage(id: string): Promise<MsgDataT | undefined> { return this.findMessage(id); }
+  findMessage(id: string): MsgDataT | undefined {
     const row = this.db.prepare("SELECT data FROM messages WHERE id = ?").get(id) as { data: string } | undefined;
     return row ? (JSON.parse(row.data) as MsgDataT) : undefined;
   }
@@ -179,9 +311,14 @@ export class SqliteStore implements Store {
   async removeMessage(id: string): Promise<void> {
     this.db.prepare("DELETE FROM messages WHERE id = ?").run(id);
   }
+  get generation(): string {
+    const row = this.db.prepare("SELECT value FROM sync_generation WHERE id = 1").get() as { value: string };
+    return row.value;
+  }
+
   async clearAll(): Promise<void> {
     withTransaction(this.db, () => {
-      this.db.exec("DELETE FROM messages; DELETE FROM files; DELETE FROM file_refs; DELETE FROM uploads; DELETE FROM chunks;");
+      this.db.exec("UPDATE sync_generation SET value = lower(hex(randomblob(16))); DELETE FROM removed_messages; DELETE FROM completed_uploads; DELETE FROM messages; DELETE FROM files; DELETE FROM file_refs; DELETE FROM uploads; DELETE FROM chunks;");
     });
   }
 
@@ -189,9 +326,9 @@ export class SqliteStore implements Store {
   async createUpload(s: UploadSession): Promise<void> {
     this.db
       .prepare(
-        "INSERT OR REPLACE INTO uploads(upload_id,name,size,mime,sha256,msg_id,chunk_size,chunk_count,created_at,device) VALUES (?,?,?,?,?,?,?,?,?,?)"
+        "INSERT OR REPLACE INTO uploads(upload_id,name,size,mime,sha256,msg_id,chunk_size,chunk_count,created_at,device,extra) VALUES (?,?,?,?,?,?,?,?,?,?,?)"
       )
-      .run(s.uploadId, s.name, s.size, s.mime ?? null, s.sha256 ?? null, s.msgId ?? null, s.chunkSize, s.chunkCount, s.createdAt, s.device ? JSON.stringify(s.device) : null);
+      .run(s.uploadId, s.name, s.size, s.mime ?? null, s.sha256 ?? null, s.msgId ?? null, s.chunkSize, s.chunkCount, s.createdAt, s.device ? JSON.stringify(s.device) : null, this.sessionExtra(s));
   }
   async getUpload(uploadId: string): Promise<UploadSession | undefined> {
     const r = this.db.prepare("SELECT * FROM uploads WHERE upload_id = ?").get(uploadId) as UploadRow | undefined;
@@ -201,14 +338,21 @@ export class SqliteStore implements Store {
     const rows = this.db.prepare("SELECT * FROM uploads").all() as UploadRow[];
     return rows.map(rowToSession);
   }
-  async addUploadChunk(uploadId: string, index: number): Promise<void> {
-    this.db.prepare("INSERT OR IGNORE INTO chunks(upload_id, idx) VALUES (?, ?)").run(uploadId, index);
+  chunkDigests(uploadId: string): Map<number, string> {
+    const rows = this.db.prepare("SELECT idx, digest FROM chunks WHERE upload_id = ? ORDER BY idx").all(uploadId) as {idx: number; digest: string | null}[];
+    return new Map(rows.map(row => [row.idx, row.digest ?? ""]));
+  }
+  async addUploadChunk(uploadId: string, index: number, digest?: string): Promise<void> {
+    this.db.prepare("INSERT OR REPLACE INTO chunks(upload_id, idx, digest) VALUES (?, ?, ?)").run(uploadId, index, digest ?? null);
   }
   async listUploadChunks(uploadId: string): Promise<number[]> {
     const rows = this.db.prepare("SELECT idx FROM chunks WHERE upload_id = ?").all(uploadId) as { idx: number }[];
     return rows.map((r) => r.idx).sort((a, b) => a - b);
   }
   async removeUpload(uploadId: string): Promise<void> {
+    withTransaction(this.db, () => this.clearSession(uploadId));
+  }
+  private clearSession(uploadId: string): void {
     this.db.prepare("DELETE FROM chunks WHERE upload_id = ?").run(uploadId);
     this.db.prepare("DELETE FROM uploads WHERE upload_id = ?").run(uploadId);
   }
@@ -217,23 +361,15 @@ export class SqliteStore implements Store {
 
   /** 登记物理文件元数据（不涉及引用计数）；已存在返回 false 且不覆盖首份元数据 */
   async createFile(key: string, meta: FileMetaT): Promise<boolean> {
-    return withTransaction(this.db, (): boolean => {
-      const exists = this.db.prepare("SELECT 1 FROM files WHERE key = ?").get(key);
-      if (exists) return false;
-      this.db
-        .prepare("INSERT INTO files(key, data, sha256, name_size, size, refs) VALUES (?, ?, ?, ?, ?, 0)")
-        .run(key, JSON.stringify(meta), meta.sha256 ?? null, nameSizeKey(meta.name, meta.size ?? 0, meta.fp), meta.size ?? null);
-      return true;
-    });
+    return this.indexFile(key, meta);
   }
-
-  /** 登记「消息 msgId 引用了文件 key」：refs+1，同一消息重复登记幂等 */
+  private indexFile(key: string, meta: FileMetaT): boolean {
+    const result = this.db.prepare("INSERT OR IGNORE INTO files(key, data, sha256, name_size, size, refs) VALUES (?, ?, ?, ?, ?, 0)")
+      .run(key, JSON.stringify(meta), meta.sha256 ?? null, nameSizeKey(meta.name, meta.size ?? 0, meta.fp), meta.size ?? null) as {changes: number};
+    return !!result.changes;
+  }
   async addFileRef(key: string, msgId: string): Promise<void> {
-    withTransaction(this.db, (): void => {
-      if (this.db.prepare("SELECT 1 FROM file_refs WHERE key = ? AND msg_id = ?").get(key, msgId)) return;
-      this.db.prepare("INSERT INTO file_refs(key, msg_id) VALUES (?, ?)").run(key, msgId);
-      this.db.prepare("UPDATE files SET refs = refs + 1 WHERE key = ?").run(key);
-    });
+    withTransaction(this.db, () => this.link(key, msgId));
   }
   /** 按「文件名 + 大小 + 特征值」找已有文件（秒传快速判定；无需客户端算完整文件哈希） */
   async getFileByNameSize(name: string, size: number, fp?: string): Promise<FileMetaT | undefined> {

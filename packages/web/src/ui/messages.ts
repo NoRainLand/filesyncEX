@@ -1,11 +1,14 @@
+import type { Timeline } from "../controllers/timeline.js";
+import { repeat } from "lit/directives/repeat.js";
+import { guard } from "lit/directives/guard.js";
+import LinkifyIt from "linkify-it";
 import { html, nothing } from "lit";
-import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import type { MsgDataT } from "@filesyncex/protocol";
 import type { Lang } from "../i18n.js";
 import { dayLabel, fmtType } from "../i18n.js";
-import { FALLBACK_LIMITS, type UploadLimitsT } from "../api.js";
+import { type UploadLimitsT } from "../api.js";
 import { fmtTime, fmtSize, fmtDur, ellipsizeFileName, fileKind, waveBars } from "./helpers.js";
-import { highlightCode } from "./prism.js";
+import { renderCode } from "./highlight.js";
 import { I_FILE, I_IMG, I_COPY, I_DOWN, I_PLAY, I_PAUSE, I_TRASH } from "./icons.js";
 import { LANG_LIST, langLabel } from "./lang.js";
 
@@ -14,13 +17,19 @@ export interface UploadRec {
   key: string;
   name: string;
   pct: number;
+  verifyPct?: number;
   size: number;
   kind: string;
   fail?: boolean;
+  paused?: boolean;
+  modified?: number;
+  uploadId?: string;
+  cacheKey?: string;
+  controller?: AbortController;
   file?: File;
   coverKey?: string;
   /** 当前阶段：preparing=读首片算特征值 / uploading=上传分片 / finishing=分片已传完、服务端组装校验中 / saved=已保存但消息未回推 */
-  phase?: "preparing" | "uploading" | "finishing" | "saved";
+  phase?: "queued" | "preparing" | "uploading" | "finishing" | "saved";
   /** 真实消息 id（WS 广播到达时据此把占位卡原地替换成真实消息） */
   realId?: string;
   /** 本机预生成的消息 id：占位卡 id = `upload-<msgId>`，WS 广播与 HTTP 响应两条路径都靠它认领占位卡 */
@@ -37,6 +46,13 @@ export interface UploadRec {
  */
 export interface AppCtx {
   msgs: MsgDataT[];
+  delivery: Map<string, "sending" | "failed">;
+  retryMessage(id: string): void;
+  visibleCount: number;
+  timeline: Timeline;
+  loadOlder(): void;
+  expanded: Set<string>;
+  toggleExpanded(id: string): void;
   peers: unknown[];
   self: { deviceId: string } | null;
   lang: Lang;
@@ -66,18 +82,15 @@ export interface AppCtx {
   t: (key: string, vars?: Record<string, string>) => string;
   debounceKey: (key: string, wait: number) => boolean;
   deleteMsg: (id: string) => void;
+  pauseUpload(rec: UploadRec): void;
+  cancelUpload(rec: UploadRec): void;
   retryUpload: (rec: UploadRec) => void | Promise<void>;
   openPreview: (kind: string, msg: MsgDataT) => void;
   captureVideoCover: (m: MsgDataT) => void | Promise<void>;
   toggleAudio: (m: MsgDataT) => void;
   seekAudio: (m: MsgDataT, e: MouseEvent) => void;
-  audioSrc: (m: MsgDataT) => string | undefined;
-  copyBubble: (e: MouseEvent, m: MsgDataT) => void;
   copyText: (text: string) => void;
   copyCode: (m: MsgDataT) => void;
-  msgPressStart: (m: MsgDataT) => void;
-  msgPressEnd: () => void;
-  msgClickGuard: (e: Event) => void;
   noticeLevelLabel: (level: string) => string;
   dismissNotice: (id: number) => void;
   confirmNotice: (id: number) => void;
@@ -111,35 +124,45 @@ export function renderNotice(app: AppCtx) {
 export function renderMessages(app: AppCtx): unknown {
     if (app.msgs.length === 0) return html`<div class="empty">${app.t("empty_list")}</div>`;
     const mobile = window.innerWidth <= 640;
-    const ordered = mobile ? app.msgs : [...app.msgs].reverse();
-    const out: unknown[] = [];
-    let lastDay = "";
-    for (const m of ordered) {
+    const recent = app.msgs.slice(-app.visibleCount);
+    const ordered = mobile ? recent : recent.reverse();
+    const more = recent.length < app.msgs.length
+      ? html`<button class="older" @click=${() => app.loadOlder()}>${app.t("older")}</button>` : nothing;
+    const range = app.timeline.range(ordered);
+    const rows = repeat(ordered.slice(range.start, range.end), m => m.id, (m, i) => {
       const day = dayLabel(app.lang, m.ts, mobile);
-      if (day !== lastDay) { out.push(html`<div class="day">${day}</div>`); lastDay = day; }
-      out.push(renderMsg(app, m));
-    }
-    return out;
-  }
+      const prev = ordered[range.start + i - 1];
+      const separator = !prev || day !== dayLabel(app.lang, prev.ts, mobile);
+      const cover = m.file?.cover ?? app.videoCovers.get(m.id);
+      const dependencies = [m, mobile, app.lang, app.self?.deviceId, app.delBubble?.id === m.id,
+        app.playingId === m.id, app.delivery.get(m.id), app.expanded.has(m.id), cover,
+        app.readyThumbs.has(cover ?? m.file?.url ?? ""), m.id.startsWith("upload-") ? app.uploads : null];
+      return html`<div class="timeline-row" data-row=${m.id}>${separator ? html`<div class="day">${day}</div>` : nothing}
+        ${guard(dependencies, () => renderMsg(app, m))}</div>`;
+    });
+    return html`${mobile ? more : nothing}
+      <div style="height:${range.before}px"></div>${rows}<div style="height:${range.after}px"></div>
+      ${mobile ? nothing : more}`;
+}
 
-  /** 文字消息渲染：将 http/https URL 转为可点击链接（点击新窗口打开）；非 URL 原样显示 */
+const links = new LinkifyIt({ fuzzyEmail: false, fuzzyIP: false });
 function renderText(app: AppCtx, text: string): unknown {
-    const urlRe = /(https?:\/\/[^\s<]+)/g;
-    const parts: unknown[] = [];
-    let last = 0;
-    let m: RegExpExecArray | null;
-    let i = 0;
-    while ((m = urlRe.exec(text)) !== null) {
-      if (m.index > last) parts.push(text.slice(last, m.index));
-      const url = m[0];
-      parts.push(html`<a class="bubble-link" href="${url}" target="_blank" rel="noopener" @click=${(e: MouseEvent) => openTextLink(app, e, url)}>${url}</a>`);
-      last = m.index + url.length;
-      i++;
-      if (i > 50) break; // 极端情况防死循环
+  const parts: unknown[] = [];
+  let last = 0;
+  // 中文标点不属于链接，保留其在原文中的位置。
+  for (const token of text.matchAll(/[^，。！？；、【】「」（）：“”\s]+/gu)) {
+    for (const link of links.match(token[0]) ?? []) {
+      if (!/^https?:[/][/]/i.test(link.url)) continue;
+      const start = token.index! + link.index;
+      parts.push(text.slice(last, start));
+      parts.push(html`<a class="bubble-link" href=${link.url} target="_blank" rel="noopener"
+        @click=${(event: MouseEvent) => openTextLink(app, event, link.url)}>${link.raw}</a>`);
+      last = token.index! + link.lastIndex;
     }
-    if (last < text.length) parts.push(text.slice(last));
-    return parts.length ? parts : text;
   }
+  parts.push(text.slice(last));
+  return parts;
+}
 
 export function openTextLink(app: AppCtx, e: MouseEvent, url: string): void {
     e.preventDefault();
@@ -156,12 +179,10 @@ export function renderMsg(app: AppCtx, m: MsgDataT): unknown {
       const rec = app.uploads.find((u) => u.key === m.id);
       // 真实消息已到、但缩略图还没解码出来（settling）→ 继续走占位卡外观，盖住那一帧空白
       const settling = !!rec?.settling;
-      const pct = settling ? 100 : rec ? Math.max(0, Math.min(100, rec.pct)) : 0;
+      const progress = rec?.phase === "preparing" ? rec.verifyPct : rec?.pct;
+      const pct = settling ? 100 : Math.max(0, Math.min(100, progress ?? 0));
       const failed = !settling && !!rec?.fail;
-      // 大文件（分片）上传失败 → 可点击断点续传（File 引用仍在内存）
-      // 直传阈值以服务器下发为准（与 app.ts 的 directUploadLimit() 同一来源），否则大文件分片上传失败后无法续传
-      const directLimit = app.limits?.directUpload ?? FALLBACK_LIMITS.directUpload;
-      const retryable = failed && !!rec?.file && rec.file.size > directLimit;
+      const retryable = failed && !!rec?.file;
       // 按文件类型决定占位卡结构与尺寸（匹配真实消息）：image/video=16:9，audio=播放条，file=图标行
       const uk = (rec?.kind ?? m.kind) as string;
       const media = uk === "image" || uk === "video";
@@ -173,7 +194,11 @@ export function renderMsg(app: AppCtx, m: MsgDataT): unknown {
       const spinning = !settling && (rec?.phase === "finishing" || rec?.phase === "saved");
       // 0% / 100% 这两个「纹丝不动」的时刻都要给文字说明；进度动起来时自动隐藏
       const phPhase = rec?.phase ?? "uploading";
-      const phHintText = settling
+      const phHintText = rec?.paused ? app.t(rec.file ? "paused" : "reselect")
+        : rec?.phase === "queued" ? app.t("queued")
+        : rec?.phase === "preparing" && rec.verifyPct !== undefined
+        ? app.t("verifying")
+        : settling
         ? ""
         : pct === 0
           ? app.t(phPhase === "preparing" ? "ph_hashing" : "ph_uploading")
@@ -203,13 +228,13 @@ export function renderMsg(app: AppCtx, m: MsgDataT): unknown {
       if (media) {
         phBody = html`<div class="ph-body">${blur}<span class="ph-icon-bg">${uk === "video" ? html`<span class="ph-vplay">▶</span>` : I_IMG}</span>${ring}</div>`;
       } else if (uk === "audio") {
-        phBody = html`<div class="ph-body audio">${blur}<div class="ph-ap"><span class="ph-play">${I_PLAY}</span><div class="ph-wave">${waveBars(undefined, f?.name ?? "")}<i class="fill"></i><i class="ind"></i></div></div>${ring}</div>`;
+        phBody = html`<div class="ph-body audio">${blur}<div class="ph-ap"><span class="ph-play">${I_PLAY}</span><div class="ph-wave">${waveBars()}<i class="fill"></i><i class="ind"></i></div></div>${ring}</div>`;
       } else {
         phBody = html`<div class="ph-body file">${blur}<span class="ph-ic">${I_FILE}</span>${ring}</div>`;
       }
       // 文件/音频卡没有信息行（卡高必须与真实卡一致），失败提示改为叠在主体底部的一行小字
       if (failed && !media) {
-        phBody = html`<div class="ph-body ${uk}">${blur}${uk === "audio" ? html`<div class="ph-ap"><span class="ph-play">${I_PLAY}</span><div class="ph-wave">${waveBars(undefined, f?.name ?? "")}<i class="fill"></i><i class="ind"></i></div></div>` : html`<span class="ph-ic">${I_FILE}</span>`}${ring}<span class="ph-fail">${retryable ? app.t("resume_click") : app.t("upload_failed_ph")}</span></div>`;
+        phBody = html`<div class="ph-body ${uk}">${blur}${uk === "audio" ? html`<div class="ph-ap"><span class="ph-play">${I_PLAY}</span><div class="ph-wave">${waveBars()}<i class="fill"></i><i class="ind"></i></div></div>` : html`<span class="ph-ic">${I_FILE}</span>`}${ring}<span class="ph-fail">${retryable ? app.t("resume_click") : app.t("upload_failed_ph")}</span></div>`;
       }
       // 信息行（同真实消息 .mm：文件名 + 大小；失败的大文件提示可点击续传）
       const mm = html`<div class="ph-mm"><span class="name ${retryable ? "retry" : ""}">${failed ? (retryable ? app.t("resume_click") : app.t("upload_failed_ph")) : f?.name ? ellipsizeFileName(f.name) : app.t("upload_ph")}</span><span class="size">${f ? fmtSize(f.size) : ""}</span></div>`;
@@ -224,6 +249,14 @@ export function renderMsg(app: AppCtx, m: MsgDataT): unknown {
         <div class="avatar">${(m.sender.deviceName[0] ?? "?").toUpperCase()}</div>
         <div class="body">
           <div class="head"><span class="who">${m.sender.deviceName}</span><time>${fmtTime(m.ts)}</time></div>
+          <div class="task-line">
+            <span>${rec?.name}</span>
+            ${rec && !spinning && !settling ? html`
+              ${rec.paused || failed
+                ? html`<button class="task-resume" @click=${() => app.retryUpload(rec)}>${app.t(rec.file ? "resume" : "reselect")}</button>`
+                : html`<button class="task-pause" @click=${() => app.pauseUpload(rec)}>${app.t("pause")}</button>`}
+              <button class="task-cancel" @click=${() => app.cancelUpload(rec)}>${app.t("cancel")}</button>` : nothing}
+          </div>
           <div class="card upload-ph ${uk} ${retryable ? "retry" : ""} ${settling ? "settling" : ""}" @click=${retryable ? () => { void app.retryUpload(rec!); } : undefined}>
             ${settling ? html`<div class="ph-cover"></div>` : ""}
             ${phBody}
@@ -233,7 +266,8 @@ export function renderMsg(app: AppCtx, m: MsgDataT): unknown {
         </div>
       </div>`;
     }
-    const delBtn = html`<button class="del-corner" title=${app.t("delete")} @click=${() => { if (app.debounceKey("del-" + m.id, 500)) app.deleteMsg(m.id); }}>${I_TRASH}</button>`;
+    const delivery = app.delivery.get(m.id);
+    const delBtn = delivery ? nothing : html`<button class="del-corner" title=${app.t("delete")} @click=${() => { if (app.debounceKey("del-" + m.id, 500)) app.deleteMsg(m.id); }}>${I_TRASH}</button>`;
     const copyBtn = html`<button class="btn" @click=${() => { if (app.debounceKey("copy-" + m.id, 800)) app.copyText(m.text ?? ""); }}>${I_COPY}${app.t("copy")}</button>`;
     const copyCodeBtn = html`<button class="btn" @click=${() => { if (app.debounceKey("copy-" + m.id, 800)) app.copyCode(m); }}>${I_COPY}${app.t("copy")}</button>`;
     const downBtn = html`<a class="btn" href="${f?.url ?? "#"}" download @click=${(e: Event) => { if (!app.debounceKey("down-" + m.id, 800)) e.preventDefault(); }}>${I_DOWN}${app.t("download")}</a>`;
@@ -242,19 +276,24 @@ export function renderMsg(app: AppCtx, m: MsgDataT): unknown {
     let content: unknown;
     switch (m.kind) {
       case "text":
-        content = mobile
-          ? html`<div class="card text"><div class="bubble" @click=${(e: MouseEvent) => app.copyBubble(e, m)}>${renderText(app, m.text ?? "")}</div>${delBtn}</div>`
-          : html`<div class="card text"><div class="bubble">${renderText(app, m.text ?? "")}</div><div class="ops">${copyBtn}</div>${delBtn}</div>`;
+        content = html`<div class="card text">
+          <div class="bubble ${app.expanded.has(m.id) ? "expanded" : ""}">${renderText(app, m.text ?? "")}</div>
+          <button class="expand" hidden @click=${() => app.toggleExpanded(m.id)}>
+            ${app.t(app.expanded.has(m.id) ? "collapse" : "expand")}
+          </button>
+          ${mobile ? nothing : html`<div class="ops">${copyBtn}</div>`}
+          ${delBtn}
+        </div>`;
         break;
       case "code":
-        content = html`<div class="card code"><div class="code-head"><span class="lang">${m.code?.lang ?? "code"}</span></div><pre @click=${() => { if (app.debounceKey("pv-" + m.id, 400)) app.openPreview("code", m); }}>${unsafeHTML(highlightCode(m.code?.content ?? "", m.code?.lang ?? "ts"))}</pre><div class="ops">${copyCodeBtn}</div>${delBtn}</div>`;
+        content = html`<div class="card code"><div class="code-head"><span class="lang">${m.code?.lang ?? "code"}</span></div><pre @click=${() => { if (app.debounceKey("pv-" + m.id, 400)) app.openPreview("code", m); }}>${renderCode(m.code?.content ?? "", m.code?.lang ?? "ts")}</pre><div class="ops">${copyCodeBtn}</div>${delBtn}</div>`;
         break;
       case "image": {
         // 缩略图解码完成前保持占位外观（settling），完成后登记 readyThumbs 并淡入 —— 消除「占位→真实」闪白
         const url = f?.url ?? "";
         const settle = !app.readyThumbs.has(url);
         content = html`<div class="card img ${settle ? "settling" : ""}">
-            <div class="thumb" @click=${() => { if (app.debounceKey("pv-" + m.id, 400)) app.openPreview("image", m); }}><img src="${url}" alt="" @load=${() => app.markThumbReady(url)} @error=${() => app.markThumbReady(url)} /></div>
+            <div class="thumb" @click=${() => { if (app.debounceKey("pv-" + m.id, 400)) app.openPreview("image", m); }}><img loading="lazy" decoding="async" src="${url}" alt="" @load=${() => app.markThumbReady(url)} @error=${() => app.markThumbReady(url)} /></div>
             <div class="ovl" @click=${(e: Event) => e.stopPropagation()}><span class="mm"><span class="name">${f?.name ? ellipsizeFileName(f.name) : ""}</span><span class="size">${f ? fmtSize(f.size) : ""}</span></span><span class="ops">${downBtn}</span></div>${delBtn}
           </div>`;
         break;
@@ -267,7 +306,7 @@ export function renderMsg(app: AppCtx, m: MsgDataT): unknown {
         content = html`<div class="card video ${settle ? "settling" : ""}">
             <div class="vthumb" @click=${() => { if (app.debounceKey("pv-" + m.id, 400)) app.openPreview("video", m); }}>
               ${cover
-                ? html`<img class="vcover" src="${coverUrl}" alt="" @load=${() => app.markThumbReady(coverUrl)} @error=${() => app.markThumbReady(coverUrl)} />`
+                ? html`<img loading="lazy" decoding="async" class="vcover" src="${coverUrl}" alt="" @load=${() => app.markThumbReady(coverUrl)} @error=${() => app.markThumbReady(coverUrl)} />`
                 : html`<video src="${f?.url ?? ""}" muted playsinline webkit-playsinline preload="metadata" @loadeddata=${() => app.captureVideoCover(m)}></video>`}
             </div>
             <div class="ovl" @click=${(e: Event) => e.stopPropagation()}><span class="mm"><span class="name">${f?.name ? ellipsizeFileName(f.name) : ""}</span><span class="size">${f ? fmtSize(f.size) : ""}</span></span><span class="ops">${downBtn}</span></div>${delBtn}
@@ -278,8 +317,7 @@ export function renderMsg(app: AppCtx, m: MsgDataT): unknown {
         content = html`<div class="card audio ${app.playingId === m.id ? "playing" : ""}" data-id="${m.id}">
             <div class="ap">
               <button class="play" @click=${() => { if (app.debounceKey("play-" + m.id, 400)) app.toggleAudio(m); }}>${app.playingId === m.id ? I_PAUSE : I_PLAY}</button>
-              <div class="wave" @click=${(e: MouseEvent) => app.seekAudio(m, e)}>${waveBars(f?.peaks, f?.name ?? "")}<i class="fill"></i><i class="ind"></i></div>
-              <audio src="${app.audioSrc(m) ?? ""}" preload="none"></audio>
+              <div class="wave" @click=${(e: MouseEvent) => app.seekAudio(m, e)}>${waveBars(f?.peaks)}<i class="fill"></i><i class="ind"></i></div>
             </div>
             <div class="mm"><span class="name">${f?.name ? ellipsizeFileName(f.name) : app.t("audio_name")}</span><span class="size">${f ? fmtSize(f.size) : ""}${f?.dur ? html` · ${fmtDur(f.dur)}` : ""}</span></div>
             <div class="ops">${downBtn}</div>${delBtn}
@@ -297,10 +335,13 @@ export function renderMsg(app: AppCtx, m: MsgDataT): unknown {
         break;
     }
 
-    return html`<div class="msg ${app.delBubble?.id === m.id ? "del-selected" : ""}" data-id="${m.id}" @touchend=${app.msgPressEnd} @mousedown=${() => app.msgPressStart(m)} @mouseup=${app.msgPressEnd} @mouseleave=${app.msgPressEnd} @contextmenu=${(e: Event) => { if (window.innerWidth <= 640) e.preventDefault(); }} @click=${(e: Event) => app.msgClickGuard(e)}>
+    return html`<div class="msg ${app.delBubble?.id === m.id ? "del-selected" : ""}" data-id="${m.id}" @contextmenu=${(e: Event) => { if (window.innerWidth <= 640) e.preventDefault(); }}>
       <div class="avatar">${(m.sender.deviceName[0] ?? "?").toUpperCase()}</div>
       <div class="body">
-        <div class="head">${head}</div>
+        <div class="head">${head}
+          ${delivery === "failed" ? html`<button class="retry-send" @click=${() => app.retryMessage(m.id)}>${app.t("send_retry")}</button>`
+            : delivery === "sending" ? app.t("sending") : nothing}
+        </div>
         ${content}
       </div>
     </div>`;

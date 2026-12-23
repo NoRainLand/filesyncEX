@@ -17,7 +17,7 @@ export class SocketServer {
   private offs: (() => void)[] = [];
   private hbTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(engine: SyncEngine, wss: WebSocketServer) {
+  constructor(engine: SyncEngine, wss: WebSocketServer, private generation = randomUUID() as string) {
     this.engine = engine;
     this.wss = wss;
 
@@ -90,19 +90,21 @@ export class SocketServer {
         if (!this.engine.self) this.engine.self = frame.device;
         const peers = this.peerList();
         const msgs = await this.engine.listMessages();
-        this.send(conn.ws, { type: "welcome", self: frame.device, msgs, peers });
+        this.send(conn.ws, { type: "welcome", ack: true, generation: this.generation, self: frame.device, msgs, peers });
         this.engine.setPeers(peers);
         break;
       }
       case "send": {
         if (!conn.device) return;
-        const msg: MsgDataT = MsgData.parse({
-          ...frame.msg,
-          id: randomUUID(), // 服务端权威 id
-          sender: conn.device, // 以登记的设备身份为准
-          ts: Date.now(),
-        });
-        await this.engine.addMessage(msg);
+        const id = frame.id ?? randomUUID();
+        const msg: MsgDataT = MsgData.parse({ ...frame.msg, id, sender: conn.device, ts: Date.now() });
+        try {
+          const ok = await this.engine.acceptDraft(msg);
+          if (frame.id) this.send(conn.ws, { type: "ack", id, ok });
+        } catch (error) {
+          if (frame.id) this.send(conn.ws, { type: "ack", id, ok: false });
+          throw error;
+        }
         break;
       }
       case "del": {
@@ -144,12 +146,13 @@ export class SocketServer {
   }
 
   /** 重置后广播：给所有在线客户端发空 welcome（msgs=[]），前端立即清空消息列表；不关闭连接、不重启 */
-  broadcastReset(): void {
+  broadcastReset(generation: string = randomUUID()): void {
+    this.generation = generation;
     const peers = this.peerList();
     const fallback = { deviceId: "__system__", deviceName: "filesyncEX", color: "#047878", platform: "other" as const };
     for (const c of this.conns.values()) {
       if (c.ws.readyState === c.ws.OPEN) {
-        this.send(c.ws, { type: "welcome", self: c.device ?? this.engine.self ?? fallback, msgs: [], peers });
+        this.send(c.ws, { type: "welcome", ack: true, generation: this.generation, reset: true, self: c.device ?? this.engine.self ?? fallback, msgs: [], peers });
       }
     }
   }

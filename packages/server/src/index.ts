@@ -1,3 +1,5 @@
+import { background } from "./worker.js";
+import { inspectSnapshot, type SnapshotState } from "./snapshot.js";
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
@@ -108,38 +110,27 @@ function getRequire(): NodeJS.Require {
  * （better-sqlite3 的 `.node` 与 Node 版本强绑定，升级 Node 就要重新编译，预编译包常常滞后）。
  * 打包目标 node24 下 better-sqlite3 尚无 ABI 137 预编译包，故打包产物必须走内置实现。
  */
-async function openSqlite(file: string): Promise<{ db: SqliteLike; backup?: (dest: string) => Promise<void> }> {
-  type DatabaseSyncCtor = new (path: string) => SqliteLike & { backup?: (dest: string) => Promise<void> };
-  let DatabaseSync: DatabaseSyncCtor | undefined;
-  try {
-    DatabaseSync = (getRequire()("node:sqlite") as { DatabaseSync?: DatabaseSyncCtor }).DatabaseSync;
-  } catch {
-    DatabaseSync = undefined;
+function openSqlite(file: string): SqliteLike {
+  const require = getRequire();
+  if (Number(process.versions.node.split(".")[0]) >= 22 && process.getBuiltinModule?.("node:sqlite")) {
+    const { DatabaseSync } = require("node:sqlite") as { DatabaseSync: new (path: string) => SqliteLike };
+    return new DatabaseSync(file);
   }
-  if (DatabaseSync) {
-    const db = new DatabaseSync(file);
-    // node:sqlite 的 backup() 在 24+ 提供；没有就退回「复制文件」的兜底（导出时会用到）
-    const backup = typeof db.backup === "function" ? (dest: string) => db.backup!(dest) : undefined;
-    return { db, backup };
-  }
-  // 回退：better-sqlite3（老 Node 上仍可用）。用 require 惰性取，避免在无原生模块的运行时（如 Bun）顶层就崩
-  const req2 = getRequire();
-  const BetterSqlite3 = (req2("better-sqlite3") as { default?: typeof import("better-sqlite3") }).default ?? req2("better-sqlite3");
-  const db = new (BetterSqlite3 as unknown as new (p: string) => SqliteLike & { backup: (dest: string) => Promise<void> })(file);
-  return { db, backup: async (dest: string) => { await (db as unknown as { backup: (d: string) => Promise<void> }).backup(dest); } };
+  const Database = require("better-sqlite3") as new (path: string) => SqliteLike;
+  return new Database(file);
 }
 
-async function createStore(cfg: ServerConfig): Promise<{ store: Store; backupDb?: (dest: string) => Promise<void> }> {
+async function createStore(cfg: ServerConfig): Promise<{ store: Store }> {
   if (cfg.store === "memory") {
     const s = new MemoryStore();
     await s.init();
     return { store: s };
   }
   try {
-    const { db, backup } = await openSqlite(cfg.dbFile ?? "filesync.db");
+    const db = openSqlite(cfg.dbFile ?? "filesync.db");
     const s = new SqliteStore(db);
     await s.init();
-    return { store: s, backupDb: backup };
+    return { store: s };
   } catch (e) {
     const msg = String((e as Error).message);
     // 原生模块与当前 Node ABI 不匹配：**不再静默降级内存存储**。
@@ -154,13 +145,14 @@ async function createStore(cfg: ServerConfig): Promise<{ store: Store; backupDb?
           `原因：${msg.split("\n")[0]}`,
           "",
           "修复办法（任选其一）：",
-          "  1) 用 Node 18/20 运行（仓库根有 .nvmrc：nvm use 18）；",
+          "  1) 用 Node 24 运行（仓库根有 .nvmrc：nvm use）；",
           "  2) 重新编译原生模块：pnpm rebuild better-sqlite3；",
           "  3) 想改用内存存储（数据不持久化）：设置环境变量 FSEX_ALLOW_MEMORY_STORE=1 或在 serverConfig.json 里写 {\"store\":\"memory\"}。",
         ].join("\n")
       );
     }
-    console.warn("[store] better-sqlite3 初始化失败，降级为内存存储（数据不会持久化）:", msg);
+    if (process.env.FSEX_ALLOW_MEMORY_STORE !== "1") throw e;
+    console.warn("[store] SQLite 初始化失败，降级为内存存储（数据不会持久化）:", msg);
     const s = new MemoryStore();
     await s.init();
     return { store: s };
@@ -213,7 +205,15 @@ export async function run(opts: RunOptions = {}): Promise<RunResult> {
 
   // 允许外部注入 Store（测试 / 非 Node 运行时）；否则按配置创建 sqlite / memory
   const injected = opts.store;
-  const { store, backupDb } = injected ? { store: injected, backupDb: undefined } : await createStore(cfg);
+  const store = injected ?? (await createStore(cfg)).store;
+  const backupDb = store instanceof SqliteStore ? (dest: string, signal: AbortSignal) => {
+    // 注入的内存 SQLite 句柄和旧 Node 仍使用原连接创建快照。
+    if (process.getBuiltinModule?.("node:sqlite") && fs.existsSync(cfg.dbFile) && path.resolve(store.filename()) === path.resolve(cfg.dbFile)) {
+      return background<SnapshotState>("snapshot", { source: cfg.dbFile, dest }, signal);
+    }
+    store.snapshot(dest);
+    return inspectSnapshot(openSqlite(dest));
+  } : undefined;
   const engine = new SyncEngine(store, { historyLimit: cfg.historyLimit });
 
   // 首次启动（无任何历史消息）插入欢迎消息——沿用旧版 filesync 的假消息
@@ -232,7 +232,7 @@ export async function run(opts: RunOptions = {}): Promise<RunResult> {
     console.warn("[welcome] 插入欢迎消息失败:", (e as Error).message);
   }
 
-  const uploads = new UploadService({ store, engine, uploadDir: cfg.uploadDir, chunkSizeMin: cfg.chunkSizeMin, chunkSizeMax: cfg.chunkSizeMax, maxFileSize: cfg.maxFileSize, directUpload: cfg.directUpload });
+  const uploads = new UploadService({ ...cfg, store, engine });
   uploads.startSweeper(); // 启动时 + 每 6h 回收废弃分片会话目录 / 孤儿封面 / 组装临时文件
   void uploads.backfillWaveforms(); // 老消息补波形（当前版本之前上传的音频没有 peaks），后台跑不阻塞启动
   // 系统操作（关闭/重置）：close 在下方定义，用占位引用，运行时端点调用时已就绪
@@ -245,18 +245,19 @@ export async function run(opts: RunOptions = {}): Promise<RunResult> {
     },
     /** 重置服务器：清空全部消息/文件/上传会话，服务器保持运行（不关闭/不重启）；广播空 welcome 让所有前端立即同步为空列表 */
     reset: async (): Promise<void> => {
+      const old = cfg.uploadDir + ".reset-" + randomUUID();
+      fs.renameSync(cfg.uploadDir, old);
       try {
+        fs.mkdirSync(cfg.uploadDir);
         await store.clearAll();
-        // 清空物理上传目录
-        if (cfg.uploadDir) {
-          fs.rmSync(cfg.uploadDir, { recursive: true, force: true });
-          fs.mkdirSync(cfg.uploadDir, { recursive: true });
-        }
-        console.log("[sys] 已清空全部数据（服务器保持运行）");
-      } catch (e) {
-        console.warn("[sys] 重置数据失败:", (e as Error).message);
+      } catch (error) {
+        if (fs.existsSync(cfg.uploadDir)) fs.rmdirSync(cfg.uploadDir);
+        fs.renameSync(old, cfg.uploadDir);
+        throw error;
       }
-      wsServer.broadcastReset(); // 让所有在线客户端立即清空消息列表（不断开连接）
+      void fs.promises.rm(old, { recursive: true, force: true }).catch(error => console.warn("清理旧目录失败", error));
+      uploads.audio.clear();
+      wsServer.broadcastReset(store instanceof SqliteStore ? store.generation : undefined); // 让所有在线客户端立即清空消息列表（不断开连接）
     },
   };
   const app = createHttpApp(cfg, engine, uploads, backupDb, systemOps);
@@ -271,7 +272,7 @@ export async function run(opts: RunOptions = {}): Promise<RunResult> {
   wss.on("error", () => {
     /* server error 已由下方 httpServer error 处理，此处吞掉避免 unhandled 崩溃 */
   });
-  const wsServer = new SocketServer(engine, wss);
+  const wsServer = new SocketServer(engine, wss, store instanceof SqliteStore ? store.generation : undefined);
 
   // 端口监听：默认端口被占用时自动向后探测空闲端口（最多 20 个），并打印切换提示
   const MAX_PORT_TRIES = 20;

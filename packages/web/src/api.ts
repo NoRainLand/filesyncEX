@@ -1,6 +1,7 @@
+import { parallelism, transfer } from "./controllers/uploads.js";
 import type { UploadInitResT, UploadCompleteResT } from "@filesyncex/protocol";
 import { getDevice } from "./device.js";
-import { fileFingerprint } from "./fingerprint.js";
+import { fileFingerprint, digestFile } from "./fingerprint.js";
 
 /** HTTP API 客户端（相对路径，走 Vite 代理或同源静态服务） */
 
@@ -40,14 +41,21 @@ export const FALLBACK_LIMITS: UploadLimitsT = {
 };
 
 let healthPromise: Promise<HealthT> | null = null;
-/** 获取服务器健康信息（真实局域网 IP/端口/版本）。共享 Promise：多次调用只发一次请求，失败回退空对象 */
-export function fetchHealth(): Promise<HealthT> {
-  if (!healthPromise) {
-    healthPromise = fetch("/api/health")
-      .then((r) => r.json() as Promise<HealthT>)
-      .catch(() => ({} as HealthT));
-  }
-  return healthPromise;
+let expires = 0;
+export function fetchHealth(refresh = false): Promise<HealthT> {
+  if (!refresh && healthPromise && Date.now() < expires) return healthPromise;
+  expires = Date.now() + 60000;
+  const request: Promise<HealthT> = fetch("/api/health", { cache: "no-store" })
+    .then(response => {
+      if (!response.ok) throw new Error("读取配置失败");
+      return response.json() as Promise<HealthT>;
+    })
+    .catch(() => {
+      if (healthPromise === request) healthPromise = null;
+      return {};
+    });
+  healthPromise = request;
+  return request;
 }
 
 /** 取服务器上传限制（失败回退默认值；界面显示上限与上传前预检都用它） */
@@ -71,6 +79,10 @@ interface InitUploadInput {
   mime?: string;
   /** 文件特征值（前 1 MiB 的 SHA-256）：服务端据此 + 文件名 + 大小做秒传判定 */
   firstChunkSha256?: string;
+  sha256?: string;
+  lastModified?: number;
+  verifyResume?: boolean;
+  canVerifyDigest?: boolean;
   /** 本机预生成的消息 id（服务端沿用，便于客户端认领占位卡） */
   msgId?: string;
   device: import("@filesyncex/protocol").DeviceInfoT;
@@ -78,22 +90,25 @@ interface InitUploadInput {
   coverKey?: string;
 }
 
-export async function apiUploadInit(input: InitUploadInput): Promise<UploadInitResT> {
+export async function apiUploadInit(input: InitUploadInput, signal?: AbortSignal): Promise<UploadInitResT> {
   const r = await fetch("/api/upload/init", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(input),
+    body: JSON.stringify(input), signal,
   });
   if (!r.ok) throw new Error((await r.json()).error ?? "上传初始化失败");
   return (await r.json()) as UploadInitResT;
 }
 
-export async function apiUploadChunk(uploadId: string, index: number, data: ArrayBuffer | Blob): Promise<void> {
+export async function apiUploadChunk(uploadId: string, index: number, data: ArrayBuffer | Blob, signal?: AbortSignal): Promise<void> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= CHUNK_MAX_RETRIES; attempt++) {
     try {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), CHUNK_TIMEOUT_MS);
+      signal?.throwIfAborted();
+      const abort = () => ctrl.abort();
+      signal?.addEventListener("abort", abort, { once: true });
+      const timer = setTimeout(abort, CHUNK_TIMEOUT_MS);
       let r: Response;
       try {
         r = await fetch(`/api/upload/chunk/${uploadId}/${index}`, {
@@ -104,10 +119,12 @@ export async function apiUploadChunk(uploadId: string, index: number, data: Arra
         });
       } finally {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
       }
       if (!r.ok) throw new Error((await r.json()).error ?? `分片 ${index} 上传失败`);
       return;
     } catch (e) {
+      signal?.throwIfAborted();
       lastErr = e;
       // 网络抖动/瞬时断连：退避后重试该分片（断点续传兜底，失败再整体中断）
       if (attempt < CHUNK_MAX_RETRIES) {
@@ -141,28 +158,41 @@ export async function apiUploadComplete(uploadId: string): Promise<UploadComplet
 }
 
 /** 小文件直接上传：一次 POST 整个文件，跳过分片（消除「上传前等待」） */
-export async function apiUploadDirect(file: File, device: import("@filesyncex/protocol").DeviceInfoT, coverKey?: string, fingerprint?: string, msgId?: string): Promise<UploadCompleteResT> {
+export async function apiUploadDirect(file: File, device: import("@filesyncex/protocol").DeviceInfoT, coverKey?: string, fingerprint?: string, msgId?: string,
+  progress?: (sent: number, total: number) => void, finishing?: () => void, signal?: AbortSignal): Promise<UploadCompleteResT> {
   const q = new URLSearchParams({ name: file.name, mime: file.type || "", device: JSON.stringify(device) });
   if (coverKey) q.set("coverKey", coverKey);
   // 特征值由客户端算好传入（服务端也会从数据里独立算一遍并比对），用于秒传判定
   if (fingerprint) q.set("fp", fingerprint);
   // 消息 id 由本机预生成：直传路径服务端不广播，靠它把 HTTP 响应与占位卡对上
   if (msgId) q.set("msgId", msgId);
-  const r = await fetch(`/api/upload/direct?${q.toString()}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/octet-stream" },
-    body: file,
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/upload/direct?" + q.toString());
+    xhr.timeout = 120000;
+    xhr.responseType = "json";
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = event => progress?.(event.loaded, file.size);
+    xhr.upload.onload = () => finishing?.();
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300 && xhr.response?.ok) resolve(xhr.response);
+      else reject(new Error(xhr.response?.error ?? "上传失败"));
+    };
+    xhr.onerror = xhr.onabort = xhr.ontimeout = () => reject(new Error("上传中断"));
+    const abort = () => xhr.abort();
+    signal?.throwIfAborted();
+    signal?.addEventListener("abort", abort, { once: true });
+    xhr.onloadend = () => signal?.removeEventListener("abort", abort);
+    xhr.send(file);
   });
-  if (!r.ok) throw new Error((await r.json()).error ?? "上传失败");
-  return (await r.json()) as UploadCompleteResT;
 }
 
 /** 上传视频封面（jpeg blob）→ 返回 coverKey（随视频上传关联，服务器存为消息封面） */
-export async function apiUploadCover(blob: Blob): Promise<string> {
+export async function apiUploadCover(blob: Blob, signal?: AbortSignal): Promise<string> {
   const r = await fetch("/api/upload/cover", {
     method: "POST",
     headers: { "Content-Type": "image/jpeg" },
-    body: blob,
+    body: blob, signal,
   });
   if (!r.ok) throw new Error((await r.json()).error ?? "封面上传失败");
   const d = (await r.json()) as { coverKey: string };
@@ -186,95 +216,114 @@ const CHUNK_TIMEOUT_MS = 30_000; // 单个分片请求超时（WiFi 抖动时避
 const CHUNK_MAX_RETRIES = 4; // 单个分片最大重试次数（网络瞬时断连自动恢复）
 // 直传阈值不再硬编码：统一由服务器下发（/api/health 的 limits.directUpload），未取到时用 FALLBACK_LIMITS。
 
-/**
- * 上传文件：≤ 直传阈值直接整块上传；更大走分片（断点续传 + 秒传）。
- *
- * **不再在客户端算整文件 SHA-256**（这是「0% 停顿 3 秒」的根因）：
- * 浏览器里没有原生流式 SHA-256（局域网 HTTP 非安全上下文，`crypto.subtle` 为 undefined），
- * 纯 JS 单核 ~100 MB/s，500 MB 要 5~7 秒；多 Worker 并行也只有 1.4 倍收益（实测）。
- * 现在客户端只读前 1 MiB 算特征值（~20 ms）用于秒传/续传判定，
- * 整文件摘要由服务端组装分片时流式算出（它本来就要读一遍全部数据），作为文件 key 与 `sha256` 元数据。
- */
+async function verify(file: Blob, chunkSize: number, progress: (bytes: number) => void, signal: AbortSignal): ReturnType<typeof digestFile> {
+  signal.throwIfAborted();
+  let worker: Worker;
+  try { worker = new Worker(new URL("./digest.worker.ts", import.meta.url), { type: "module" }); }
+  catch { return digestFile(file, chunkSize, progress); }
+  try {
+    return await new Promise<Awaited<ReturnType<typeof digestFile>>>((resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      worker.onmessage = ({ data }) => {
+        if (typeof data === "number") progress(data);
+        else if (data) resolve(data);
+        else reject(new Error("文件读取失败"));
+      };
+      worker.onerror = () => reject(new Error("文件校验失败"));
+      worker.postMessage({ file, chunkSize });
+    });
+  } finally { worker.terminate(); }
+}
+
 export async function uploadFile(
   file: File,
   onProgress?: (sent: number, total: number) => void,
   coverKey?: string,
   onPhase?: (phase: "preparing" | "uploading" | "finishing") => void,
   /** 本机预先生成的消息 id：服务端沿用它与广播 id，界面才能把占位卡与真实消息对应起来 */
-  msgId?: string
+  msgId?: string,
+  onVerify: (bytes: number) => void = () => {},
+  signal = new AbortController().signal,
+  onSession?: (key: string, id: string) => void
 ): Promise<UploadCompleteResT> {
   const limits = await fetchLimits();
+  signal.throwIfAborted();
   if (limits.maxFileSize > 0 && file.size > limits.maxFileSize) {
     throw new Error(`文件过大：${fmtLimitBytes(file.size)} 超过单文件上限 ${fmtLimitBytes(limits.maxFileSize)}（可在 serverConfig.json 调整 maxFileSize）`);
   }
 
-  // 只读前 1 MiB（~20 ms）：用于秒传判定与断点续传 key
   onPhase?.("preparing");
-  const fp = await fileFingerprint(file);
-
-  // 小文件直接上传：跳过整文件哈希与分片，消除「上传前等待」
   if (file.size <= limits.directUpload) {
-    onProgress?.(file.size, file.size);
-    return await apiUploadDirect(file, getDevice(), coverKey, fp, msgId);
+    onPhase?.("uploading");
+    return transfer(signal, () => apiUploadDirect(file, getDevice(), coverKey, undefined, msgId, onProgress, () => onPhase?.("finishing"), signal));
   }
 
-  // 大文件：分片上传（服务端组装时流式算整文件 sha256 作为最终 key 与校验）
+  const fp = await fileFingerprint(file);
+  const cacheKey = ["fsex_upload_v3", file.name, file.size, file.lastModified, fp].join("_");
+  let uploadId: string | undefined;
+  const legacyKey = ["fsex_upload_v2", file.name, file.size, fp.slice(0, 16)].join("_");
+  try { uploadId = localStorage.getItem(cacheKey) ?? localStorage.getItem(legacyKey) ?? undefined; } catch { /* 隐私模式 */ }
+  const input: InitUploadInput = {
+    name: file.name, size: file.size, mime: file.type || undefined, device: getDevice(),
+    firstChunkSha256: fp, msgId, coverKey, uploadId, lastModified: file.lastModified, verifyResume: true, canVerifyDigest: true,
+  };
+  let previousSize = 0;
+  try { previousSize = Number(localStorage.getItem(cacheKey + "_size")) || 0; } catch { /* 隐私模式 */ }
+  if (!Number.isSafeInteger(previousSize) || previousSize < 1024) previousSize = 0;
+  const verified = uploadId ? await verify(file, previousSize, onVerify, signal) : undefined;
+  input.sha256 = verified?.sha256;
+  let init = await apiUploadInit(input, signal);
+  if (init.needsDigest) {
+    input.sha256 = (await verify(file, 0, onVerify, signal)).sha256;
+    init = await apiUploadInit(input, signal);
+  }
+  try { localStorage.removeItem(legacyKey); } catch { /* 隐私模式 */ }
+  if (init.existed) {
+    try { localStorage.removeItem(cacheKey); localStorage.removeItem(cacheKey + "_size"); } catch { /* 隐私模式 */ }
+    return { ok: true, msg: init.msg };
+  }
+  try { localStorage.setItem(cacheKey, init.uploadId); localStorage.setItem(cacheKey + "_size", String(init.chunkSize)); } catch { /* 隐私模式 */ }
+  onSession?.(cacheKey, init.uploadId);
+  const done = new Set<number>();
+  const { chunkSize } = init;
+  let sent = 0;
+  if (init.done.length) {
+    const hashes = verified && previousSize === chunkSize ? verified.chunks : (await verify(file, chunkSize, onVerify, signal)).chunks;
+    for (const index of init.done) {
+      if (hashes[index] && hashes[index] === init.chunkHashes?.[index]) {
+        done.add(index);
+        sent += Math.min(chunkSize, file.size - index * chunkSize);
+      }
+    }
+  }
   onPhase?.("uploading");
-  // 续传 key：文件名 + 大小 + 前 1 MiB 特征值 —— 不需要整文件摘要即可稳定复现
-  const cacheKey = `fsex_upload_v2_${file.name}_${file.size}_${fp.slice(0, 16)}`;
-  let savedUploadId: string | undefined;
+  onProgress?.(sent, file.size);
+  let next = 0;
+  let failure: unknown;
+  async function sendParts() {
+    while (!failure && next < init.chunkCount) {
+      const index = next++;
+      if (done.has(index)) continue;
+      const part = file.slice(index * chunkSize, (index + 1) * chunkSize);
+      try {
+        await transfer(signal, () => apiUploadChunk(init.uploadId, index, part, signal));
+        sent += part.size;
+        onProgress?.(sent, file.size);
+      } catch (error) { failure = error; }
+    }
+  }
+  const concurrency = parallelism();
+  await Promise.all(Array.from({ length: concurrency }, sendParts));
+  signal.throwIfAborted();
+  if (failure) throw failure;
+  // 分片全部传完 ≠ 上传结束：服务端还要**组装 + 校验**（流式 SHA-256、改名落盘）。
+  // 大文件这一步在机械盘上要 1~5 秒，客户端却停在 100% 不动 —— 会让人以为卡死，故单独上报一个阶段。
+  onPhase?.("finishing");
+  const res = await apiUploadComplete(init.uploadId);
   try {
-    savedUploadId = localStorage.getItem(cacheKey) ?? undefined;
+    localStorage.removeItem(cacheKey); localStorage.removeItem(cacheKey + "_size");
   } catch {
     /* noop */
   }
-  const init = await apiUploadInit({
-    name: file.name,
-    size: file.size,
-    mime: file.type || undefined,
-    firstChunkSha256: fp,
-    msgId,
-    device: getDevice(),
-    uploadId: savedUploadId,
-    coverKey,
-  });
-  if (init.existed) {
-    try {
-      localStorage.removeItem(cacheKey);
-    } catch {
-      /* noop */
-    }
-    return { ok: true, msg: undefined };
-  }
-  try {
-    const done = new Set(init.done);
-    const chunkSize = init.chunkSize;
-    let sent = done.size * chunkSize;
-    for (let i = 0; i < init.chunkCount; i++) {
-      if (done.has(i)) continue;
-      const start = i * chunkSize;
-      const chunk = file.slice(start, Math.min(start + chunkSize, file.size));
-      await apiUploadChunk(init.uploadId, i, chunk);
-      sent += chunk.size;
-      onProgress?.(Math.min(sent, file.size), file.size);
-    }
-    // 分片全部传完 ≠ 上传结束：服务端还要**组装 + 校验**（流式 SHA-256、改名落盘）。
-    // 大文件这一步在机械盘上要 1~5 秒，客户端却停在 100% 不动 —— 会让人以为卡死，故单独上报一个阶段。
-    onPhase?.("finishing");
-    const res = await apiUploadComplete(init.uploadId);
-    try {
-      localStorage.removeItem(cacheKey);
-    } catch {
-      /* noop */
-    }
-    return res;
-  } catch (e) {
-    // 中断：记住 uploadId 供续传
-    try {
-      localStorage.setItem(cacheKey, init.uploadId);
-    } catch {
-      /* noop */
-    }
-    throw e;
-  }
+  return res;
 }

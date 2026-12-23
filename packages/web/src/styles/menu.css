@@ -1,0 +1,25 @@
+.del-bubble { --bubble-bg: var(--bg); position: fixed; z-index: 700; width: 200px; box-sizing: border-box; background: var(--bubble-bg); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); padding: 12px; animation: dbIn .16s ease; }
+@keyframes dbIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.del-bubble.text-actions { display: flex; padding: 5px; --bubble-bg: var(--surface); height: 56px; }
+.text-actions button {
+  flex: 1; display: flex; align-items: center; justify-content: center; gap: 7px;
+  color: var(--primary); background: transparent; border: 0; border-radius: 8px;
+  font: 600 15px var(--mono); cursor: pointer;
+}
+.text-actions button:active { background: var(--surface-2); }
+.text-actions button.remove { color: var(--pink); }
+.text-actions svg { width: 18px; height: 18px; }
+.text-actions button + button { position: relative; }
+.text-actions button + button::before { content: ""; position: absolute; left: 0; height: 20px; border-left: 1px solid var(--line); }
+.del-bubble .db-text { font-size: 13px; color: var(--ink); text-align: center; margin-bottom: 10px; }
+.del-bubble .db-ops { display: flex; gap: 8px; }
+.del-bubble .db-ops .btn { flex: 1; padding: 8px 0; font-size: 13px; border-radius: 8px; justify-content: center; }
+.del-bubble .db-ops .btn.cancel { background: var(--surface-2); color: var(--ink); border: 1px solid var(--line); }
+.del-bubble .db-ops .btn.del { background: var(--pink); color: #fff; }
+/* 气泡箭头：::after 描边三角（大 1px，--line 色）+ ::before 填充三角（--bg 色）盖住中间留出描边 */
+.del-bubble::after { content: ""; position: absolute; top: -7px; left: var(--arrow, 50%); transform: translateX(-50%); border: 7px solid transparent; border-bottom-color: var(--line); border-top: none; }
+.del-bubble::before { content: ""; position: absolute; top: -6px; left: var(--arrow, 50%); transform: translateX(-50%); border: 6px solid transparent; border-bottom-color: var(--bubble-bg); border-top: none; z-index: 1; }
+.del-bubble.above::after { top: auto; bottom: -7px; border-bottom: none; border-top: 7px solid var(--line); }
+.del-bubble.above::before { top: auto; bottom: -6px; border-bottom: none; border-top: 6px solid var(--bubble-bg); }
+/* 长按删除：磨砂遮罩（点击取消）+ 选中消息浮起 */
+.del-mask { touch-action: none; position: fixed; inset: 0; z-index: 690; background: var(--frost-bg); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }

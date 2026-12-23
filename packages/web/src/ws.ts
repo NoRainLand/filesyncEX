@@ -1,10 +1,14 @@
+import { saveDraft, forgetDraft, restoreDrafts, lifetime, type Outgoing } from "./controllers/outbox.js";
 import type { ClientFrameT, ServerFrameT, DeviceInfoT, MsgDataT } from "@filesyncex/protocol";
 
 interface WsHandlers {
   onConnecting?: () => void;
-  onOpen?: () => void;
+  onOpen?: (reconnected: boolean) => void;
+  onRetry?: (remaining: number) => void;
+  onExhausted?: () => void;
   onClose?: () => void;
-  onWelcome?: (self: DeviceInfoT, msgs: MsgDataT[], peers: DeviceInfoT[]) => void;
+  onWelcome?: (self: DeviceInfoT, msgs: MsgDataT[], peers: DeviceInfoT[], reset: boolean, generation: string) => void;
+  onDelivery?: (id: string, state: "sending" | "failed" | "sent") => void;
   onAdd?: (msg: MsgDataT) => void;
   /** 消息更新（如补充视频封面） */
   onUpdate?: (msg: MsgDataT) => void;
@@ -24,38 +28,53 @@ export class WsClient {
   private url: string;
   private handlers: WsHandlers;
   private retry = 0;
-  private closedByUser = false;
-  private autoReconnect = true;
+  private timer?: ReturnType<typeof setTimeout>;
+  private maxRetries: number;
+  private ready = false;
+  private acknowledges = false;
+  private generation = "";
+  private device = "";
+  private pending = new Map<string, Outgoing & { timer?: number }>();
   private queue: ClientFrameT[] = [];
   private hbTimer: ReturnType<typeof setInterval> | null = null;
   private lastPong = 0;
   connected = false;
 
-  constructor(url: string, handlers: WsHandlers, autoReconnect = true) {
+  constructor(url: string, handlers: WsHandlers, autoReconnect: boolean | number = true) {
     this.url = url;
     this.handlers = handlers;
-    this.autoReconnect = autoReconnect;
+    this.maxRetries = typeof autoReconnect === "number" ? autoReconnect : autoReconnect ? Infinity : 0;
   }
 
   connect(): void {
-    this.closedByUser = false;
+    if (this.ws) return;
+    clearTimeout(this.timer);
     this.handlers.onConnecting?.();
+    let socket: WebSocket;
     try {
-      this.ws = new WebSocket(this.url);
+      socket = new WebSocket(this.url);
     } catch {
+      this.disconnected();
       return;
     }
-    this.ws.onopen = () => {
+    this.ws = socket;
+    socket.onopen = () => {
+      if (this.ws !== socket) return;
+      const reconnected = this.retry > 0;
       this.connected = true;
       this.retry = 0;
       this.lastPong = Date.now();
       this.startHeartbeat();
-      this.handlers.onOpen?.();
-      // 补发连接期间缓存的帧
-      for (const f of this.queue) this.send(f);
-      this.queue = [];
+      this.handlers.onOpen?.(reconnected);
+
     };
-    this.ws.onmessage = (e) => {
+    // 欢迎帧恢复期间按序处理后续广播，避免旧快照覆盖刚到的消息。
+    let received = Promise.resolve();
+    socket.onmessage = e => {
+      received = received.then(() => receive(e)).catch(error => console.error("消息处理失败", error));
+    };
+    const receive = async (e: MessageEvent) => {
+      if (this.ws !== socket) return;
       let frame: ServerFrameT;
       try {
         frame = JSON.parse(String(e.data)) as ServerFrameT;
@@ -63,10 +82,47 @@ export class WsClient {
         return;
       }
       switch (frame.type) {
-        case "welcome":
-          this.handlers.onWelcome?.(frame.self, frame.msgs, frame.peers);
+        case "welcome": {
+          const generation = frame.generation ?? "legacy";
+          const reset = !!frame.reset || (!!this.generation && this.generation !== generation);
+          const saved = await restoreDrafts();
+          if (this.ws !== socket) return;
+          this.ready = true;
+          this.acknowledges = !!frame.ack;
+          this.device = frame.self.deviceId;
+          this.generation = generation;
+          if (reset) {
+            for (const item of this.pending.values()) clearTimeout(item.timer);
+            this.pending.clear();
+            this.queue = [];
+          }
+          for (const item of saved) {
+            const id = item.frame.id;
+            if (!id || item.device !== this.device) continue;
+            if (item.generation !== generation || Date.now() - item.created >= lifetime) {
+              void forgetDraft(id);
+            } else if (!this.pending.has(id)) this.pending.set(id, item);
+          }
+          for (const msg of frame.msgs) this.confirm(msg.id);
+          for (const [id, item] of this.pending) {
+            if (Date.now() - item.created >= lifetime) this.confirm(id);
+            else if (!item.generation) {
+              item.generation = generation;
+              item.device = this.device;
+              void saveDraft(item);
+            }
+          }
+          this.handlers.onWelcome?.(frame.self, frame.msgs, frame.peers, reset, generation);
+          for (const queued of this.queue.splice(0)) this.send(queued);
+          for (const id of this.pending.keys()) this.retryMessage(id);
+          break;
+        }
+        case "ack":
+          if (frame.ok) this.confirm(frame.id);
+          else this.handlers.onDelivery?.(frame.id, "failed");
           break;
         case "add":
+          this.confirm(frame.msg.id);
           this.handlers.onAdd?.(frame.msg);
           break;
         case "update":
@@ -91,23 +147,29 @@ export class WsClient {
           break;
       }
     };
-    this.ws.onclose = () => {
-      this.connected = false;
-      this.stopHeartbeat();
-      this.handlers.onClose?.();
-      if (!this.closedByUser && this.autoReconnect) {
-        const delay = Math.min(1000 * 2 ** this.retry, 15000);
-        this.retry++;
-        setTimeout(() => this.connect(), delay);
-      }
+    socket.onclose = () => {
+      if (this.ws !== socket) return;
+      this.ws = null;
+      this.disconnected();
     };
-    this.ws.onerror = () => {
-      try {
-        this.ws?.close();
-      } catch {
-        /* noop */
-      }
+    socket.onerror = () => {
+      if (this.ws === socket) socket.close();
     };
+  }
+
+  private disconnected(): void {
+    this.connected = false;
+    this.stopHeartbeat();
+    this.ready = false;
+    this.handlers.onClose?.();
+    if (this.retry >= this.maxRetries) {
+      this.handlers.onExhausted?.();
+      return;
+    }
+    this.handlers.onRetry?.(this.maxRetries - this.retry);
+    const delay = Math.min(1000 * 2 ** this.retry, 15000);
+    this.retry++;
+    this.timer = setTimeout(() => this.connect(), delay);
   }
 
   /** 心跳：每 30s 发一次 ping；超过 90s 未收到 pong 判定失联，主动关闭触发重连 */
@@ -139,8 +201,43 @@ export class WsClient {
     }
   }
 
+  pendingMessages(sender: DeviceInfoT): MsgDataT[] {
+    return Array.from(this.pending, ([id, item]) => ({ ...item.frame.msg, sender, id, ts: item.created }));
+  }
+
+  private confirm(id: string): void {
+    const item = this.pending.get(id);
+    if (!item) return;
+    clearTimeout(item.timer);
+    this.pending.delete(id);
+    void forgetDraft(id);
+    this.handlers.onDelivery?.(id, "sent");
+  }
+
+  retryMessage(id: string): void {
+    const item = this.pending.get(id);
+    if (!item) return;
+    if (Date.now() - item.created >= lifetime) return this.confirm(id);
+    clearTimeout(item.timer);
+    this.handlers.onDelivery?.(id, "sending");
+    item.timer = window.setTimeout(() => this.handlers.onDelivery?.(id, "failed"), 10000);
+    if (!this.ready || this.ws?.readyState !== WebSocket.OPEN) return;
+    this.ws.send(JSON.stringify(item.frame));
+    if (!this.acknowledges) this.confirm(id);
+  }
+
   /** 未连接时缓存，连接后补发（保证 hello 最先） */
   send(frame: ClientFrameT): void {
+    if (frame.type === "send" && frame.id) {
+      const id = frame.id;
+      const entry = { frame, generation: this.generation, device: this.device, created: Date.now() };
+      this.pending.set(id, entry);
+      this.handlers.onDelivery?.(id, "sending");
+      if (this.generation) void saveDraft(entry).then(() => {
+        if (this.pending.get(id) === entry) this.retryMessage(id);
+      });
+      return;
+    }
     if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       this.queue.push(frame);
       return;
@@ -149,20 +246,24 @@ export class WsClient {
   }
 
   close(): void {
-    this.closedByUser = true;
+    clearTimeout(this.timer);
     this.stopHeartbeat();
-    this.ws?.close();
+    this.connected = false;
+    this.ready = false;
+    const socket = this.ws;
+    this.ws = null;
+    socket?.close();
   }
 
-  /** 通知确认后主动重连：关闭现有连接并立即重连（重置指数退避） */
+  dispose(): void {
+    this.close();
+    for (const item of this.pending.values()) clearTimeout(item.timer);
+    this.pending.clear();
+  }
+
   forceReconnect(): void {
-    this.closedByUser = false;
+    this.close();
     this.retry = 0;
-    try {
-      this.ws?.close();
-    } catch {
-      /* noop */
-    }
     this.connect();
   }
 }

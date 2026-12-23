@@ -1,17 +1,3 @@
-/**
- * 文件特征值（指纹）：**文件前 1 MiB 的标准 SHA-256**。
- *
- * 为什么不用「整文件 SHA-256」：浏览器里没有可用的原生流式 SHA-256
- * （局域网 `http://192.168.x.x` 不是安全上下文，`crypto.subtle` 为 undefined，已实测），
- * 纯 JS 实现单核只有 ~100 MB/s（实测 500 MB：读盘 1.4 GB/s，哈希仅 100 MB/s，磁盘不是瓶颈）。
- * 500 MB 文件整文件哈希要 5~7 秒，而多 Worker 并行也只有 1.4 倍收益（Web Crypto 单核上限所致），
- * 这段等待正好显示为「上传进度 0%」，是体感卡顿的主因。
- *
- * 因此客户端只读文件开头 1 MiB 算指纹（500 MB 文件耗时 ~20 ms，快 300 倍），
- * 真正的整文件 SHA-256 交给服务端在组装分片时流式计算 —— 它本来就要读一遍全部数据，
- * 且结果仍作为文件 key 与 `sha256` 元数据，秒传/去重所需的安全性不变。
- */
-
 /** 参与指纹的固定前缀长度（不随分片大小变化，保证直传与分片两条路径算法一致） */
 export const FINGERPRINT_BYTES = 1024 * 1024;
 
@@ -23,7 +9,23 @@ export async function fileFingerprint(file: Blob): Promise<string> {
   return hasher.hex();
 }
 
-/* ---------- 以下为纯 JS 标准 SHA-256（仅在「前 1 MiB」这个量级上运行） ---------- */
+/** 普通 HTTP 局域网也能用，按块读取以限制 Worker 的内存。 */
+export async function digestFile(file: Blob, chunkSize: number, progress: (bytes: number) => void) {
+  const whole = createSha256();
+  const chunks: string[] = [];
+  const step = chunkSize || 4 * FINGERPRINT_BYTES;
+  for (let offset = 0; offset < file.size; offset += step) {
+    const bytes = new Uint8Array(await file.slice(offset, offset + step).arrayBuffer());
+    whole.update(bytes);
+    if (chunkSize) {
+      const part = createSha256();
+      part.update(bytes);
+      chunks.push(part.hex());
+    }
+    progress(offset + bytes.length);
+  }
+  return { sha256: whole.hex(), chunks };
+}
 
 const K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,

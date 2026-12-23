@@ -47,6 +47,10 @@ export const ServerConfigSchema = z.object({
   webDir: z.string().default("../web/dist"),
   dbFile: z.string().optional(),
   uploadDir: z.string().optional(),
+  /** 仅清理被历史上限裁掉且已无引用的附件，容量为软上限（字节）。 */
+  autoCleanup: z.boolean().default(false),
+  orphanFileRetentionDays: z.number().int().nonnegative().default(30),
+  maxStorageSize: z.number().int().nonnegative().default(0),
   historyLimit: z.number().int().positive().default(500),
   /** 单个文件大小上限（字节，默认 16 GiB；0 = 不限制）。超限时 init 直接拒绝，客户端也会先本地预检 */
   maxFileSize: z.number().int().nonnegative().default(DEFAULT_MAX_FILE_SIZE),

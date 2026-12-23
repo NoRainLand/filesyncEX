@@ -1,26 +1,29 @@
 {
   "name": "@filesyncex/web",
-  "version": "6.6.3",
+  "version": "6.7.0",
   "private": true,
   "license": "GPL-2.0-or-later",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -p tsconfig.json && vite build",
-    "preview": "vite preview"
+    "build": "tsc -p tsconfig.json && vite build && node scripts/fonts.mjs",
+    "preview": "vite preview",
+    "test:browser": "node test/mobile.mjs"
   },
   "dependencies": {
     "@filesyncex/protocol": "workspace:*",
-    "clipboard": "^2.0.11",
+    "linkify-it": "^5.0.0",
     "lit": "^3.1.4",
     "prism-themes": "^1.9.0",
     "prismjs": "^1.30.0",
     "qrcode": "^1.5.4"
   },
   "devDependencies": {
-    "@types/clipboard": "^2.0.10",
+    "@types/linkify-it": "^5.0.0",
     "@types/prismjs": "^1.26.6",
     "@types/qrcode": "^1.5.6",
+    "playwright": "1.56.1",
+    "subset-font": "^2.10.0",
     "typescript": "^5.5.4",
     "vite": "^5.4.0"
   }

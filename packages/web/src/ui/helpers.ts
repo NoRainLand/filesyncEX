@@ -20,6 +20,21 @@ function fmtTime(ts: number): string {
   const d = new Date(ts);
   return `${d.getFullYear()}/${p2(d.getMonth() + 1)}/${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
 }
+/** 剪贴板图片使用粘贴时的本地时间，日期顺序为年、日、月。 */
+export function namePastedImage(file: File, now: Date, names: Set<string>): File {
+  if (fileKind(file.name, file.type) !== "image") return file;
+  const date = `${now.getFullYear()}${p2(now.getDate())}${p2(now.getMonth() + 1)}`;
+  const time = `${p2(now.getHours())}${p2(now.getMinutes())}${p2(now.getSeconds())}`;
+  const subtype = file.type.split("/")[1]?.split("+")[0];
+  const ext = file.name.match(/\.([a-z0-9]+)$/i)?.[1] || subtype || "png";
+  const base = `IMG_COPY_${date}_${time}`;
+  let filename = `${base}.${ext}`;
+  let sequence = 1;
+  while (names.has(filename)) filename = `${base}_${++sequence}.${ext}`;
+  names.add(filename);
+  return new File([file], filename, { type: file.type, lastModified: file.lastModified });
+}
+
 /* 日期分组（dayLabel）/ 文件类型（fmtType）已迁移到 i18n.ts，按当前语言返回中/英文 */
 const fmtSize = (n: number): string => {
   if (n < 1024) return n + " B";
@@ -51,63 +66,23 @@ function fileKind(name: string, mime?: string): "image" | "audio" | "video" | "f
   }
   const ext = name.split(".").pop()?.toLowerCase();
   if (ext && ["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg"].includes(ext)) return "image";
-  if (ext && ["mp3", "wav", "ogg", "m4a", "flac", "aac"].includes(ext)) return "audio";
+  if (ext && ["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"].includes(ext)) return "audio";
   if (ext && ["mp4", "webm", "mov", "mkv", "avi"].includes(ext)) return "video";
   return "file";
 }
 
-/**
- * 音频频谱条。
- *
- * - 有真实峰值（服务端上传时解码算出的 `file.peaks`，0~100）→ 按真实波形画条；
- *   这是**唯一**能让不同音频看起来不同的来源（振幅包络，不是 FFT）。
- * - 没有峰值（老消息 / 解码失败 / 还没算出来）→ 回退到「按文件名派生」的占位波形：
- *   虽然是假的，但**每条消息各不相同且稳定**，不会出现「所有音频频谱一模一样」的观感。
- *
- * 移动端由 CSS 每 3 根只显示 1 根（指示器方式），因此条形数量在两种端上一致。
- */
-const waveBars = (peaks?: readonly number[], seed = "") => {
-  const N = 96;
-  const heights = peaks?.length ? resamplePeaks(peaks, N) : placeholderPeaks(N, seed);
-  return heights.map((h) => html`<i class="bar" style="height:${h.toFixed(1)}%"></i>`);
-};
-
-/** 把任意长度的峰值数组重采样成 n 根（取每段最大，保留波峰特征） */
-function resamplePeaks(peaks: readonly number[], n: number): number[] {
-  const out: number[] = [];
-  for (let i = 0; i < n; i++) {
-    const start = Math.floor((i * peaks.length) / n);
-    const end = Math.max(start + 1, Math.floor(((i + 1) * peaks.length) / n));
-    let m = 0;
-    for (let k = start; k < end && k < peaks.length; k++) m = Math.max(m, peaks[k] ?? 0);
-    // 与服务端一致：留一条细线，静音段也不至于完全空白
-    out.push(Math.max(4, Math.min(100, m)));
-  }
-  return out;
-}
-
-/** 占位波形：用文件名做种子的确定性伪随机（同一条消息稳定，不同文件不同形状） */
-function placeholderPeaks(n: number, seed: string): number[] {
-  let s = 2166136261;
-  for (let i = 0; i < seed.length; i++) {
-    s ^= seed.charCodeAt(i);
-    s = Math.imul(s, 16777619) >>> 0;
-  }
-  const rand = (): number => {
-    s = (Math.imul(s ^ (s >>> 15), 2246822507) + 1013904223) >>> 0;
-    return (s >>> 8) / 0x1000000;
-  };
-  const out: number[] = [];
-  let prev = 0.4;
-  for (let i = 0; i < n; i++) {
-    const t = i / (n - 1);
-    // 中间略高的包络（像真实音乐的响度分布）+ 有种子的一阶平滑噪声
-    const env = 0.25 + 0.75 * Math.exp(-Math.pow((t - 0.5) / 0.3, 2));
-    const smooth = 0.35 * rand() + 0.65 * prev;
-    prev = smooth;
-    out.push(Math.max(8, Math.min(100, env * (35 + smooth * 65))));
-  }
-  return out;
+/** 缺少音频数据时只画进度轨道。窄屏合并相邻时间段的能量，保留短促声音。 */
+function waveBars(peaks?: readonly number[]) {
+  if (!peaks?.length) return html`<i class="wave-track"></i>`;
+  const count = window.innerWidth <= 640 ? 32 : 96;
+  return Array.from({ length: count }, (_, i) => {
+    const start = Math.floor(i * peaks.length / count);
+    const end = Math.max(start + 1, Math.floor((i + 1) * peaks.length / count));
+    let energy = 0;
+    for (let j = start; j < end; j++) energy += peaks[j]! ** 2;
+    const height = Math.max(4, Math.sqrt(energy / (end - start)));
+    return html`<i class="bar" style="height:${height.toFixed(1)}%"></i>`;
+  });
 }
 
 export { fmtTime, fmtSize, fmtDur, ellipsizeFileName, fileNameMax, fileKind, waveBars };

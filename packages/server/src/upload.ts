@@ -1,10 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID, createHash, timingSafeEqual } from "node:crypto";
-import { SyncEngine, type Store } from "@filesyncex/core";
-import { parse, UploadInitReq, UploadInitRes, UploadChunkRes, UploadCompleteRes } from "@filesyncex/protocol";
+import { SyncEngine, type Store, type UploadSession } from "@filesyncex/core";
+import { type FileMetaT, type MsgDataT, parse, UploadInitReq, UploadInitRes, UploadChunkRes, UploadCompleteRes } from "@filesyncex/protocol";
 import { computeChunkPlan, DEFAULT_CHUNK_SIZE_MAX, DEFAULT_CHUNK_SIZE_MIN } from "./config.js";
-import { decodeToChannels, computePeaks } from "./wave.js";
+import { AudioCache } from "./AudioCache.js";
+
+const WAVE_VERSION = 2;
 
 /** 小于该大小（字节）的文件走「直接上传」，跳过分片（小文件分片开销大于收益） */
 export const DIRECT_LIMIT = 8 * 1024 * 1024; // 8 MiB
@@ -70,6 +72,9 @@ export interface UploadServiceOptions {
   maxFileSize?: number;
   /** 直传阈值（字节；≤ 该值走整块直传，默认 8 MiB） */
   directUpload?: number;
+  autoCleanup?: boolean;
+  maxStorageSize?: number;
+  orphanFileRetentionDays?: number;
 }
 
 /** 比较两个 sha256 十六进制串（恒定时间，长度不等直接 false） */
@@ -101,7 +106,20 @@ const FALLBACK_SENDER: import("@filesyncex/protocol").DeviceInfoT = {
 export class UploadService {
   private store: Store;
   private engine: SyncEngine;
-  private uploadDir: string;
+  readonly audio: AudioCache;
+  readonly uploadDir: string;
+  exporting = false;
+  requests = 0;
+  private sweeping = false;
+  private backgroundWrites = 0;
+  private async writing<T>(operation: () => Promise<T>): Promise<T> {
+    this.backgroundWrites++;
+    try { return await operation(); }
+    finally { this.backgroundWrites--; }
+  }
+  get busy(): boolean {
+    return this.requests > 0 || this.backgroundWrites > 0 || this.exporting || this.sweeping || this.sessions.size > 0 || this.writes.size > 0;
+  }
   /** 分片大小上下限（实际切片按文件大小在区间内动态取） */
   chunkSizeMin: number;
   chunkSizeMax: number;
@@ -109,16 +127,21 @@ export class UploadService {
   maxFileSize: number;
   /** 直传阈值（字节）：≤ 该值走整块直传（跳过哈希/分片） */
   directLimit: number;
-  /** 物理文件 key → 最后一次被引用/保护的时刻（孤儿清理依据：未进索引又超时的封面才会删） */
-  private touched = new Map<string, number>();
-  /** uploadId → 关联的封面 key（内存表；服务器重启后客户端断点续传会重新携带 coverKey） */
-  private sessionCovers = new Map<string, string>();
+  private writes = new Map<string, Map<number, Promise<unknown>>>();
+  private sessions = new Map<string, Promise<unknown>>();
+  private autoCleanup: boolean;
+  private maxStorageSize: number;
+  private retentionMs: number;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(opts: UploadServiceOptions) {
+    this.autoCleanup = opts.autoCleanup ?? false;
+    this.maxStorageSize = opts.maxStorageSize ?? 0;
+    this.retentionMs = (opts.orphanFileRetentionDays ?? 30) * 86400000;
     this.store = opts.store;
     this.engine = opts.engine;
     this.uploadDir = opts.uploadDir;
+    this.audio = new AudioCache(opts.uploadDir);
     this.chunkSizeMin = opts.chunkSizeMin ?? DEFAULT_CHUNK_SIZE_MIN;
     this.chunkSizeMax = opts.chunkSizeMax ?? DEFAULT_CHUNK_SIZE_MAX;
     this.maxFileSize = opts.maxFileSize ?? 0;
@@ -155,35 +178,58 @@ export class UploadService {
     if (this.maxFileSize > 0 && req.size > this.maxFileSize) {
       return { ok: false, error: this.overLimitError(req.size) };
     }
-    // 断点续传：客户端携带上次 uploadId 且 name/size 匹配 → 复用会话，返回已传分片
-    // 切片一律用**会话里记录的那一个**（同一文件每次 init 都会算出同样的值，见 computeChunkPlan）
-    if (req.uploadId) {
-      const prev = await this.store.getUpload(req.uploadId);
-      if (prev && prev.name === req.name && prev.size === req.size) {
-        const done = await this.store.listUploadChunks(prev.uploadId);
-        return {
-          ok: true,
-          res: { uploadId: prev.uploadId, chunkSize: prev.chunkSize, chunkCount: prev.chunkCount, done, existed: false } as import("@filesyncex/protocol").UploadInitResT,
-        };
-      }
-    }
-
-    // 动态切片：按文件大小在 [chunkSizeMin, chunkSizeMax] 内取（大文件用大切片，压住分片数与请求开销）
     const { chunkSize, chunkCount } = computeChunkPlan(req.size, this.chunkSizeMin, this.chunkSizeMax);
     const uploadId = randomUUID();
+    const plan = { uploadId, chunkSize, chunkCount, done: [], existed: false };
+    const digest = req.sha256?.toLowerCase();
+    if (req.uploadId) {
+      const id = req.uploadId;
+      const resumed = await this.serial(id, async () => {
+        const previous = this.store.completedMessage(id);
+        if (previous?.file?.sha256 && previous.file.sha256 === digest && previous.file.name === req.name
+          && previous.file.size === req.size && previous.sender.deviceId === req.device.deviceId
+          && await this.store.getMessage(previous.id)) {
+          return { ...plan, uploadId: id, existed: true, msg: previous, file: previous.file };
+        }
+        const prev = await this.store.getUpload(id);
+        if (!prev || prev.name !== req.name || prev.size !== req.size) return;
+        if (prev.sha256 && prev.sha256 !== digest) return;
+        if (prev.firstChunkSha256 && prev.firstChunkSha256 !== req.firstChunkSha256) return;
+        if (prev.lastModified !== undefined && prev.lastModified !== req.lastModified) return;
+        if (!digest || (!req.verifyResume && !prev.sha256)) return;
+        const chunkHashes: Record<string, string> = {};
+        const done: number[] = [];
+        for (const [index, saved] of this.store.chunkDigests(id)) {
+          const part = path.join(this.sessionDir(id), index + ".part");
+          const stat = await fs.promises.stat(part).catch(() => undefined);
+          if (stat?.size !== this.expectedSize(prev, index)) continue;
+          const hash = saved || createHash("sha256").update(await fs.promises.readFile(part)).digest("hex");
+          if (!saved) await this.store.addUploadChunk(id, index, hash);
+          chunkHashes[index] = hash;
+          done.push(index);
+        }
+        this.store.resumeUpload({ ...prev, sha256: digest, createdAt: Date.now(), msgId: req.msgId ?? prev.msgId,
+          coverKey: prev.coverKey ?? req.coverKey, firstChunkSha256: req.firstChunkSha256, lastModified: req.lastModified });
+        return { uploadId: id, chunkSize: prev.chunkSize, chunkCount: prev.chunkCount, done, chunkHashes, existed: false };
+      });
+      if (resumed) return { ok: true, res: resumed };
+    }
 
-    // 秒传判定（两级，客户端都不需要先算整文件摘要）：
-    //  ① 首选「文件名 + 大小 + 特征值（前 1 MiB 的 SHA-256）」：客户端只读 1 MiB 即可命中，
-    //     且「同名同大小但内容不同」不会误命中（特征值由内容决定）；
-    //  ② 兼容旧客户端：仍接受整文件 sha256 命中
-    const existing = (await this.store.getFileByNameSize(req.name, req.size, req.firstChunkSha256)) ?? (req.sha256 ? await this.store.getFileBySha(req.sha256) : undefined);
-    if (existing && existing.key) {
-      // 同内容不同名：消息名用用户本次上传的名字，key/url/sha256/size 沿用旧文件
-      const meta = { ...existing, name: req.name, mime: req.mime || existing.mime };
-      const msg = this.fileMessage(req.device, meta, await this.newMessageId(req.msgId));
-      await this.engine.addMessage(msg);
-      await this.store.addFileRef(existing.key, msg.id);
-      return { ok: true, res: { uploadId, chunkSize, chunkCount, done: [], existed: true, file: existing, msg } as import("@filesyncex/protocol").UploadInitResT };
+    const candidate = digest ? await this.store.getFileBySha(digest)
+      : await this.store.getFileByNameSize(req.name, req.size, req.firstChunkSha256);
+    if (candidate?.key && candidate.size === req.size && candidate.sha256 && this.filePath(candidate.key)) {
+      const full = digest ?? (req.size <= FINGERPRINT_BYTES ? req.firstChunkSha256 : undefined);
+      if (!full && req.firstChunkSha256 && req.canVerifyDigest) return { ok: true, res: { ...plan, needsDigest: true } };
+      if (full && shaEquals(full, candidate.sha256)) {
+        const id = this.newMessageId(req.msgId);
+        if (fs.statSync(path.join(this.uploadDir, candidate.key), { throwIfNoEntry: false })?.size === req.size) {
+          const meta = { ...candidate, name: req.name, mime: req.mime || candidate.mime };
+          const coverKey = req.coverKey ?? this.coverFrom(meta);
+          const msg = this.fileMessage(req.device, meta, id);
+          await this.publish(msg, coverKey);
+          return { ok: true, res: { ...plan, existed: true, file: meta, msg } };
+        }
+      }
     }
 
     await this.store.createUpload({
@@ -191,41 +237,83 @@ export class UploadService {
       name: req.name,
       size: req.size,
       mime: req.mime,
-      sha256: req.sha256,
+      sha256: digest,
+      firstChunkSha256: req.firstChunkSha256,
+      lastModified: req.lastModified,
+      coverKey: req.coverKey,
       msgId: req.msgId,
       chunkSize,
       chunkCount,
       createdAt: Date.now(),
       device: req.device,
     });
-    if (req.coverKey) this.setSessionCover(uploadId, req.coverKey);
     fs.mkdirSync(this.sessionDir(uploadId), { recursive: true });
-    const done = await this.store.listUploadChunks(uploadId);
-    const res = UploadInitRes.parse({ uploadId, chunkSize, chunkCount, done, existed: false });
+    const res = UploadInitRes.parse(plan);
     return { ok: true, res };
   }
 
-  /**
-   * 保存一个分片（异步写盘，单片 ≤ chunkSize 不阻塞事件循环）。
-   * 额外校验单片大小：超过约定分片大小的请求直接给出**可读错误**，
-   * 否则会被 express.raw 的 64MB 上限拦成笼统的「请求体过大」，用户无法判断原因。
-   */
-  async chunk(uploadId: string, index: number, buf: Buffer): Promise<{ ok: true; res: UploadChunkRes } | { ok: false; error: string }> {
+  /** 独占操作等待当前所有写片，后续写片排到独占操作之后。 */
+  private async serial<T>(id: string, operation: () => Promise<T>): Promise<T> {
+    const pending = this.writes.get(id)?.values() ?? [];
+    const task = Promise.allSettled([this.sessions.get(id), ...pending]).then(operation);
+    this.sessions.set(id, task);
+    try { return await task; }
+    finally { if (this.sessions.get(id) === task) this.sessions.delete(id); }
+  }
+
+  private expectedSize(s: UploadSession, index: number): number {
+    return Math.min(s.chunkSize, s.size - index * s.chunkSize);
+  }
+
+  async chunk(uploadId: string, index: number, buf: Buffer) {
+    const writes = this.writes.get(uploadId) ?? new Map<number, Promise<unknown>>();
+    this.writes.set(uploadId, writes);
+    const task = Promise.allSettled([this.sessions.get(uploadId), writes.get(index)])
+      .then(() => this.writeChunk(uploadId, index, buf));
+    writes.set(index, task);
+    try { return await task; }
+    finally {
+      if (writes.get(index) === task) writes.delete(index);
+      if (!writes.size) this.writes.delete(uploadId);
+    }
+  }
+
+  private async writeChunk(uploadId: string, index: number, buf: Buffer): Promise<{ ok: true; res: UploadChunkRes } | { ok: false; error: string }> {
     const s = await this.store.getUpload(uploadId);
     if (!s) return { ok: false, error: "上传会话不存在" };
-    if (index < 0 || index >= s.chunkCount) return { ok: false, error: "分片下标越界" };
-    // 最后一片允许小于等于分片大小；其余分片必须不超过约定大小（留 4KB 余量容忍编码差异）
-    if (buf.length > s.chunkSize + 4096) {
-      return { ok: false, error: `分片过大：${fmtBytes(buf.length)}（应为 ${fmtBytes(s.chunkSize)}/片，请按 init 返回的 chunkSize 切分）` };
+    if (!Number.isInteger(index) || index < 0 || index >= s.chunkCount) return { ok: false, error: "分片下标越界" };
+    const expected = this.expectedSize(s, index);
+    if (buf.length !== expected) {
+      const reason = buf.length > expected ? "分片过大" : "分片不完整";
+      return { ok: false, error: reason + "，预期 " + expected + " 字节，实际 " + buf.length + " 字节" };
     }
-    fs.mkdirSync(this.sessionDir(uploadId), { recursive: true });
-    await fs.promises.writeFile(path.join(this.sessionDir(uploadId), index + ".part"), buf);
-    await this.store.addUploadChunk(uploadId, index);
+    const part = path.join(this.sessionDir(uploadId), index + ".part");
+    await fs.promises.mkdir(this.sessionDir(uploadId), { recursive: true });
+    await fs.promises.writeFile(part + ".tmp", buf);
+    await fs.promises.rename(part + ".tmp", part);
+    await this.store.addUploadChunk(uploadId, index, createHash("sha256").update(buf).digest("hex"));
+    this.store.resumeUpload({ ...s, createdAt: Date.now() });
     return { ok: true, res: { ok: true, index } };
   }
 
   /** 组装分片为最终文件并广播文件消息（流式：边读分片边写盘 + 流式 SHA-256，大文件不整块入内存） */
-  async complete(uploadId: string): Promise<{ ok: true; res: UploadCompleteRes } | { ok: false; error: string }> {
+  cancel(uploadId: string, msgId: string): Promise<boolean> {
+    return this.serial(uploadId, async () => {
+      const session = await this.store.getUpload(uploadId);
+      if (!session || session.msgId !== msgId) return false;
+      await this.store.removeUpload(uploadId);
+      await fs.promises.rm(this.sessionDir(uploadId), { recursive: true, force: true });
+      return true;
+    });
+  }
+
+  complete(uploadId: string) {
+    return this.serial(uploadId, () => this.assemble(uploadId));
+  }
+
+  private async assemble(uploadId: string): Promise<{ ok: true; res: UploadCompleteRes } | { ok: false; error: string }> {
+    const completed = this.store.completedMessage(uploadId);
+    if (completed) return { ok: true, res: { ok: true, msg: completed } };
     const s = await this.store.getUpload(uploadId);
     if (!s) return { ok: false, error: "上传会话不存在" };
     const dir = this.sessionDir(uploadId);
@@ -237,43 +325,37 @@ export class UploadService {
     const prefix = createPrefixSha256(FINGERPRINT_BYTES, (hex) => { fp = hex; });
     try {
       // 组装阶段先算摘要（final key 需要），故先写临时文件、算完摘要再改名
-      const out = fs.createWriteStream(tmpPath);
+      const hashes = this.store.chunkDigests(uploadId);
+      const out = await fs.promises.open(tmpPath, "w");
       try {
         for (let i = 0; i < s.chunkCount; i++) {
-          const p = path.join(dir, i + ".part");
-          if (!fs.existsSync(p)) {
-            throw new Error("缺少分片 " + i);
+          const part = path.join(dir, i + ".part");
+          if (!fs.existsSync(part)) throw new Error("缺少分片 " + i);
+          const data = await fs.promises.readFile(part);
+          if (data.length !== this.expectedSize(s, i)) throw new Error("分片长度异常 " + i);
+          const saved = hashes.get(i);
+          if (saved && saved !== createHash("sha256").update(data).digest("hex")) {
+            await this.store.addUploadChunk(uploadId, i, "");
+            throw new Error("分片内容校验失败 " + i);
           }
-          const data = await fs.promises.readFile(p);
           sha.update(data);
           prefix.update(data);
-          // 背压：await 写回调（drain 后才会回调），磁盘慢于读时不会把整文件堆在内存
-          await new Promise<void>((res, rej) => {
-            out.write(data, (e) => (e ? rej(e) : res()));
-          });
+          await out.writeFile(data);
         }
+        if ((await out.stat()).size !== s.size) throw new Error("合并文件长度异常");
       } finally {
-        await new Promise<void>((res) => {
-          out.end(() => res());
-        });
+        await out.close();
       }
       prefix.done();
       const digest = sha.digest("hex");
-      // 客户端若声明了整文件 sha256（旧客户端/脚本），仍然校验：不一致说明数据有问题，宁可拒绝
-      // 新客户端不再计算整文件摘要（浏览器里太慢），此时 sha256 为空，校验交给服务端自己算出的 digest。
+      if (s.firstChunkSha256 && !shaEquals(s.firstChunkSha256, fp!)) throw new Error("文件前缀校验失败");
       if (s.sha256 && !shaEquals(s.sha256, digest)) {
         fs.rmSync(tmpPath, { force: true });
         return { ok: false, error: `文件校验失败：实际 sha256 与 init 声明不一致（声明 ${s.sha256.slice(0, 12)}… 实际 ${digest.slice(0, 12)}…），请重新上传` };
       }
+      if (!(await this.store.getUpload(uploadId))) throw new Error("上传会话已清除");
       const key = digest.slice(0, 12) + "_" + safeName;
       const finalPath = path.join(this.uploadDir, key);
-      const alreadyOnDisk = fs.existsSync(finalPath);
-      if (alreadyOnDisk) fs.rmSync(tmpPath, { force: true }); // 同内容同名的物理文件已存在，保留原文件
-      else fs.renameSync(tmpPath, finalPath);
-      // 清理分片临时目录与会话
-      fs.rmSync(dir, { recursive: true, force: true });
-      await this.store.removeUpload(uploadId);
-
       const meta = {
         name: s.name,
         size: s.size,
@@ -285,43 +367,15 @@ export class UploadService {
         url: "/api/file/" + encodeURIComponent(key),
         cover: undefined as string | undefined,
       };
-      const coverKey = this.coverKeyOf(uploadId);
-      if (coverKey) {
-        meta.cover = "/api/file/" + encodeURIComponent(coverKey);
-        this.touched.set(coverKey, Date.now());
-      }
       const sender = s.device ?? this.engine.self ?? FALLBACK_SENDER;
-      // 音频：顺手算出波形峰值（播放时本来就要解码）
-      await this.attachWaveform(meta, finalPath);
-      await this.store.createFile(key, meta); // 建文件索引（已存在则保留首份元数据）
-      const msg = this.fileMessage(sender, meta, await this.newMessageId(s.msgId));
-      await this.engine.addMessage(msg);
-      await this.store.addFileRef(key, msg.id); // 登记「该消息引用此文件」
-      if (coverKey) await this.registerCover(coverKey, msg.id);
+      const msg = this.fileMessage(sender, meta, this.newMessageId(s.msgId));
+      this.install(tmpPath, finalPath, s.size);
+      await this.publish(msg, s.coverKey, uploadId);
+      await fs.promises.rm(dir, { recursive: true, force: true }).catch(error => console.warn("清理分片失败", error));
       return { ok: true, res: { ok: true, msg } };
     } catch (e) {
       fs.rmSync(tmpPath, { force: true });
       return { ok: false, error: "组装失败: " + String((e as Error).message) };
-    }
-  }
-
-  /**
-   * 音频：解码算出波形峰值，写进文件元数据（前端据此画真实频谱条）。
-   *
-   * 为什么放在上传流程里：`/api/stream` 播放时本来就要解码一遍，这里顺手把形状留下，
-   * 既不需要额外的解码次数，也能让「别的设备」直接拿到同一份波形（不必各自解码）。
-   * 解码失败/不是音频时静默跳过 —— 前端会回退到占位波形，不影响上传。
-   */
-  private async attachWaveform(meta: { mime?: string; name: string; peaks?: number[]; dur?: number }, absPath: string): Promise<void> {
-    if (!this.isAudio(meta.mime, meta.name)) return;
-    try {
-      const decoded = await decodeToChannels(absPath);
-      if (!decoded?.channelData?.length) return;
-      const { peaks, dur } = computePeaks(decoded);
-      if (peaks.length) meta.peaks = peaks;
-      if (dur > 0) meta.dur = Math.round(dur * 100) / 100;
-    } catch {
-      /* 解码失败：不阻塞上传，前端回退占位波形 */
     }
   }
 
@@ -332,12 +386,7 @@ export class UploadService {
     return !!ext && ["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"].includes(ext);
   }
 
-  /**
-   * 给「本版本之前上传的音频消息」补上波形峰值（它们元数据里没有 peaks，界面上会全部显示同一套占位波形）。
-   *
-   * 只在启动时后台跑一次，逐个处理并写回元数据（`updateMessage` 会广播，前端拿到 peaks 后自动换成真实波形）。
-   * 任一条失败都跳过，不影响服务启动。
-   */
+  /** 启动后逐条升级旧版波形，单个文件解码失败时继续处理其余录音。 */
   async backfillWaveforms(): Promise<number> {
     let fixed = 0;
     try {
@@ -345,14 +394,10 @@ export class UploadService {
       const audioMsgs = msgs.filter((m) => m.file?.key && this.isAudio(m.file.mime, m.file.name));
       for (const m of audioMsgs) {
         const f = m.file!;
-        if (f.peaks?.length) continue;
-        const abs = this.filePath(f.key!);
-        if (!abs) continue; // 物理文件不在了（被清理）：跳过，不影响启动
-        const meta = { mime: f.mime, name: f.name } as { mime?: string; name: string; peaks?: number[]; dur?: number };
-        await this.attachWaveform(meta, abs);
-        if (!meta.peaks?.length) continue; // 解码失败：前端回退占位波形
-        await this.engine.updateMessage(m.id, { ...m, file: { ...f, peaks: meta.peaks, dur: meta.dur } });
-        fixed++;
+        if (f.peaks?.length && f.waveVersion === WAVE_VERSION) continue;
+        try {
+          if (await this.fillWaveform(m)) fixed++;
+        } catch (error) { console.warn("[wave] 波形补算失败", m.id, error); }
       }
       if (fixed > 0) console.log(`[wave] 已为 ${fixed} 条历史音频补上波形峰值`);
     } catch (e) {
@@ -361,24 +406,54 @@ export class UploadService {
     return fixed;
   }
 
-  /**
-   * 把封面图登记进文件索引（标记「被 msgId 这条消息引用」）。
-   * 登记后：①磁盘卫生清理能识别它非孤儿；②删除消息时走统一引用计数回收物理文件。
-   */
-  async registerCover(coverKey: string, msgId: string): Promise<void> {
-    const p = this.filePath(coverKey);
-    const size = p ? (await fs.promises.stat(p)).size : 0;
-    this.touched.set(coverKey, Date.now());
-    await this.store.createFile(coverKey, { name: coverKey, size, mime: "image/jpeg", key: coverKey, url: "/api/file/" + encodeURIComponent(coverKey) });
-    await this.store.addFileRef(coverKey, msgId);
+  private install(tmp: string, target: string, size: number): void {
+    if (fs.statSync(tmp).size !== size) throw new Error("临时文件长度异常");
+    if (fs.statSync(target, { throwIfNoEntry: false })?.size === size) fs.unlinkSync(tmp);
+    else fs.renameSync(tmp, target);
+  }
+
+  private coverFrom(meta: FileMetaT): string | undefined {
+    return meta.cover?.split("/").pop();
+  }
+
+  private coverMeta(key?: string): FileMetaT | undefined {
+    if (!key || !/^[a-f0-9-]+_cover[.]jpg$/i.test(key)) return;
+    const file = this.filePath(key);
+    if (file) return { name: key, key, size: fs.statSync(file).size, mime: "image/jpeg", url: "/api/file/" + key };
+  }
+
+  attachCover(msg: MsgDataT, key: string): boolean {
+    const cover = this.coverMeta(key);
+    return !!cover && this.engine.attachCover(msg, cover);
+  }
+
+  private async publish(msg: MsgDataT, coverKey?: string, uploadId?: string): Promise<void> {
+    const file = msg.file!;
+    const cover = this.coverMeta(coverKey);
+    file.cover = cover?.url;
+    await this.engine.addMessage(msg, uploadId, cover);
+    if (this.isAudio(file.mime, file.name) && (!file.peaks?.length || file.waveVersion !== WAVE_VERSION)) {
+      void this.fillWaveform(msg).catch(error => console.warn("波形补算失败", error));
+    }
+  }
+
+  private async fillWaveform(msg: MsgDataT): Promise<boolean> {
+    const file = msg.file!;
+    const abs = this.filePath(file.key!);
+    if (!abs) return false;
+    const meta = (await this.audio.get(file.key!, abs, false))?.wave;
+    if (!meta?.peaks.length) return false;
+    const current = await this.engine.getMessage(msg.id);
+    if (!current?.file || current.file.key !== file.key) return false;
+    await this.engine.updateMessage(msg.id, { ...current, file: { ...current.file, peaks: meta.peaks, dur: meta.dur, waveVersion: WAVE_VERSION } });
+    return true;
   }
 
   /** 保存视频封面图（jpeg），返回 coverKey（文件存 uploadDir/<key>_cover.jpg，/api/file/<key> 可下载） */
   async saveCover(buf: Buffer): Promise<{ ok: true; coverKey: string } | { ok: false; error: string }> {
     if (!buf || buf.length === 0) return { ok: false, error: "空封面数据" };
-    const coverKey = randomUUID().slice(0, 8) + "_cover.jpg";
-    await fs.promises.writeFile(path.join(this.uploadDir, coverKey), buf);
-    this.touched.set(coverKey, Date.now());
+    const coverKey = randomUUID() + "_cover.jpg";
+    await this.writing(() => fs.promises.writeFile(path.join(this.uploadDir, coverKey), buf));
     return { ok: true, coverKey };
   }
 
@@ -387,7 +462,7 @@ export class UploadService {
     if (size > this.directLimit) return { ok: false, error: `文件过大，请用分片上传（直传上限 ${fmtBytes(this.directLimit)}）` };
     if (this.maxFileSize > 0 && size > this.maxFileSize) return { ok: false, error: this.overLimitError(size) };
     if (data.length !== size) return { ok: false, error: `文件大小不符：声明 ${size} 字节，实际 ${data.length} 字节` };
-    return this.finalize(name, size, mime, device, data, coverKey, fp, msgId);
+    return this.writing(() => this.finalize(name, size, mime, device, data, coverKey, fp, msgId));
   }
 
   /**
@@ -401,8 +476,6 @@ export class UploadService {
     const safeName = (name || "unnamed").replace(/[\\/:*?"<>|]/g, "_");
     const key = sha.slice(0, 12) + "_" + safeName;
     const finalPath = path.join(this.uploadDir, key);
-    // 同内容同名文件可能已存在（重复上传）：保留原文件，引用计数由 addFileRef 登记
-    if (!fs.existsSync(finalPath)) await fs.promises.writeFile(finalPath, data);
     // 特征值：文件前 1 MiB 的标准 SHA-256（与分片路径的同名算法一致，两条路径算出的值必然相同）
     let computedFp: string | undefined;
     const prefix = createPrefixSha256(FINGERPRINT_BYTES, (hex) => { computedFp = hex; });
@@ -419,20 +492,21 @@ export class UploadService {
       url: "/api/file/" + encodeURIComponent(key),
       cover: undefined as string | undefined,
     };
-    if (coverKey) {
-      meta.cover = "/api/file/" + encodeURIComponent(coverKey);
-      this.touched.set(coverKey, Date.now());
-    }
-
-    // 广播文件消息（发送者 = 上传者设备，或引擎默认设备）
     const sender = device ?? this.engine.self ?? FALLBACK_SENDER;
-    await this.attachWaveform(meta, finalPath); // 音频：顺手算出波形峰值
-    await this.store.createFile(key, meta); // 建文件索引（已存在则保留首份元数据）
-    const msg = this.fileMessage(sender, meta, await this.newMessageId(msgId));
-    await this.engine.addMessage(msg);
-    await this.store.addFileRef(key, msg.id); // 登记「该消息引用此文件」——与消息一一对应，删消息不会误删共享文件
-    if (coverKey) await this.registerCover(coverKey, msg.id);
-    return { ok: true, res: { ok: true, msg } };
+    const tmp = path.join(this.uploadDir, ".tmp-" + randomUUID());
+    try {
+      await fs.promises.writeFile(tmp, data);
+      const previous = msgId && this.store.findMessage(msgId);
+      if (previous && previous.sender.deviceId === sender.deviceId && previous.file?.sha256 === sha && previous.file.name === name) {
+        return { ok: true, res: { ok: true, msg: previous } };
+      }
+      const msg = this.fileMessage(sender, meta, this.newMessageId(msgId));
+      this.install(tmp, finalPath, size);
+      await this.publish(msg, coverKey);
+      return { ok: true, res: { ok: true, msg } };
+    } finally {
+      await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+    }
   }
 
   /**
@@ -442,9 +516,9 @@ export class UploadService {
    * （否则同一条消息会被客户端插两次）。但客户端给的 id 不能被无条件信任：
    * 若该 id 在库里已存在，`saveMessage` 会覆盖那条消息 —— 因此冲突时退回自行生成。
    */
-  private async newMessageId(preferred?: string): Promise<string> {
+  private newMessageId(preferred?: string): string {
     if (preferred) {
-      const clash = await this.store.getMessage(preferred);
+      const clash = this.store.findMessage(preferred);
       if (!clash) return preferred;
       console.warn("[upload] 客户端预生成的消息 id 已存在，改用服务端生成的 id:", preferred);
     }
@@ -462,19 +536,6 @@ export class UploadService {
     };
   }
 
-  private setSessionCover(uploadId: string, coverKey: string): void {
-    this.touched.set(coverKey, Date.now()); // 正在上传的封面受保护，不会被 sweep 当孤儿删除
-    this.touched.set("pending:" + coverKey, Date.now());
-    this.sessionCovers.set(uploadId, coverKey);
-  }
-
-  /** 取（并忘记）某上传会话关联的封面 key */
-  private coverKeyOf(uploadId: string): string | undefined {
-    const key = this.sessionCovers.get(uploadId);
-    if (key) this.sessionCovers.delete(uploadId);
-    return key;
-  }
-
   private kindOf(mime: string | undefined, name: string): "image" | "audio" | "video" | "file" {
     if (mime) {
       if (mime.startsWith("image/")) return "image";
@@ -483,15 +544,14 @@ export class UploadService {
     }
     const ext = name.split(".").pop()?.toLowerCase();
     if (ext && ["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg"].includes(ext)) return "image";
-    if (ext && ["mp3", "wav", "ogg", "m4a", "flac", "aac"].includes(ext)) return "audio";
+    if (ext && ["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"].includes(ext)) return "audio";
     if (ext && ["mp4", "webm", "mov", "mkv", "avi"].includes(ext)) return "video";
     return "file";
   }
 
   /** 供下载：返回最终文件绝对路径（key 白名单校验，防路径穿越） */
   filePath(key: string): string | null {
-    const decoded = decodeURIComponent(key);
-    const target = path.resolve(this.uploadDir, path.basename(decoded));
+    const target = path.resolve(this.uploadDir, path.basename(key));
     const base = path.resolve(this.uploadDir);
     if (!target.startsWith(base + path.sep)) return null;
     return fs.existsSync(target) ? target : null;
@@ -503,8 +563,20 @@ export class UploadService {
     return meta?.name || key;
   }
 
+  private deferredDeletes = new Set<string>();
+  async finishExport(): Promise<void> {
+    const pending = [...this.deferredDeletes];
+    this.deferredDeletes.clear();
+    this.exporting = false;
+    for (const key of pending) {
+      if (!(await this.store.getFile(key)) && !this.store.isReferenced(key)) this.deleteFile(key);
+    }
+  }
+
   /** 物理删除文件（引用计数归零时调用）；key 白名单校验 */
   deleteFile(key: string): void {
+    this.audio.drop(key);
+    if (this.exporting) { this.deferredDeletes.add(key); return; }
     const p = this.filePath(key);
     if (p) {
       try {
@@ -513,7 +585,6 @@ export class UploadService {
         console.warn("[upload] 删除文件失败:", (e as Error).message);
       }
     }
-    this.touched.delete(key);
   }
 
   /* ---------------- 磁盘卫生 ---------------- */
@@ -526,6 +597,7 @@ export class UploadService {
   }
 
   stopSweeper(): void {
+    this.audio.clear();
     if (this.sweepTimer) {
       clearInterval(this.sweepTimer);
       this.sweepTimer = null;
@@ -540,65 +612,54 @@ export class UploadService {
    *  4. 未被任何消息引用的孤儿封面图（超过 TTL）。
    */
   async sweep(now = Date.now()): Promise<void> {
+    if (this.sweeping) return;
+    this.sweeping = true;
     try {
       const sessions = await this.store.listUploads();
-      const known = new Set(sessions.map((s) => s.uploadId));
-      const referenced = new Set<string>();
-      const msgs = await this.store.listMessages(1_000_000);
-      for (const m of msgs) {
-        const cover = m.file?.cover;
-        const mk = cover ? /\/api\/file\/([^/]+)$/.exec(cover) : null;
-        if (mk?.[1]) {
-          try {
-            referenced.add(decodeURIComponent(mk[1]));
-          } catch {
-            /* 解码失败忽略 */
-          }
+      this.store.expireCompleted(now - SESSION_TTL_MS);
+      const protectedKeys = new Set<string>();
+      for (const s of sessions) {
+        if (s.coverKey) protectedKeys.add(s.coverKey);
+        if (now - s.createdAt > SESSION_TTL_MS && !this.sessions.has(s.uploadId) && !this.writes.has(s.uploadId)) {
+          await this.serial(s.uploadId, async () => {
+            const current = await this.store.getUpload(s.uploadId);
+            if (current && now - current.createdAt > SESSION_TTL_MS) await this.store.removeUpload(s.uploadId);
+          });
         }
-        if (m.file?.key) referenced.add(m.file.key);
+      }
+      if (this.autoCleanup) {
+        const expired = this.store.takeOrphans(now - this.retentionMs, this.maxStorageSize, protectedKeys);
+        for (const key of expired) this.deleteFile(key);
       }
       for (const dir of await fs.promises.readdir(this.uploadDir, { withFileTypes: true })) {
         const full = path.join(this.uploadDir, dir.name);
         if (dir.isDirectory()) {
-          const s = sessions.find((x) => x.uploadId === dir.name);
-          const stale = s ? now - s.createdAt > SESSION_TTL_MS : !known.has(dir.name);
-          if (stale) {
+          if (dir.name.startsWith(".export-") && this.exporting) continue;
+          if (!this.sessions.has(dir.name) && !(await this.store.getUpload(dir.name))) {
             await fs.promises.rm(full, { recursive: true, force: true });
-            if (s) await this.store.removeUpload(s.uploadId);
-            console.log(`[upload] 清理废弃上传会话 ${dir.name}（${s ? "超过 TTL" : "无会话记录"}）`);
           }
           continue;
         }
         if (!dir.isFile()) continue;
         // 组装中断的临时文件
         if (dir.name.startsWith(".tmp-")) {
+          if (this.sessions.has(dir.name.slice(5)) || this.audio.owns(full)) continue;
           const st = await fs.promises.stat(full).catch(() => null);
           if (st && now - st.mtimeMs > SESSION_TTL_MS) await fs.promises.rm(full, { force: true });
           continue;
         }
-        // 孤儿封面：未被任何消息引用且超过 TTL（上传中但未完成的由 touched 保护）
-        if (dir.name.endsWith("_cover.jpg") && !referenced.has(dir.name)) {
-          const touched = this.touched.get(dir.name) ?? 0;
-          const st = await fs.promises.stat(full).catch(() => null);
-          const since = Math.max(touched, st?.mtimeMs ?? 0);
-          if (now - since > COVER_TTL_MS) {
-            await fs.promises.rm(full, { force: true });
-            this.touched.delete(dir.name);
-            console.log(`[upload] 清理孤儿封面 ${dir.name}`);
-          }
-          continue;
-        }
-        // 历史裁剪后遗留的孤儿附件：文件索引里已无该 key，且早于 TTL
-        if (!referenced.has(dir.name) && !(await this.store.getFile(dir.name))) {
-          const st = await fs.promises.stat(full).catch(() => null);
-          if (st && now - st.mtimeMs > COVER_TTL_MS) {
-            await fs.promises.rm(full, { force: true });
-            console.log(`[upload] 清理孤儿附件 ${dir.name}`);
-          }
+        if (protectedKeys.has(dir.name)) continue;
+        // 旧库个别附件只有消息引用，没有文件索引。清理前额外保护这类文件。
+        if (this.store.isReferenced(dir.name)) continue;
+        const stat = await fs.promises.stat(full).catch(() => null);
+        if (stat && now - stat.mtimeMs > COVER_TTL_MS && !(await this.store.getFile(dir.name))) {
+          this.deleteFile(dir.name);
         }
       }
     } catch (e) {
       console.warn("[upload] 磁盘清理失败:", (e as Error).message);
+    } finally {
+      this.sweeping = false;
     }
   }
 }

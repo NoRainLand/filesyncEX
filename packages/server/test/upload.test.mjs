@@ -2,8 +2,9 @@ import { describe, it, before, after, expect } from "./helpers/testkit.mjs";
 import path from "node:path";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
-import Database from "better-sqlite3";
-import { startServer, uploadDirect, uploadChunked, openWs, device, sleep, sqliteGet } from "./helpers/server.mjs";
+import { SyncEngine } from "@filesyncex/core";
+import { UploadService } from "../dist/upload.js";
+import { startServer, uploadDirect, uploadChunked, openWs, device, sleep, sqliteGet, makeSqliteStore, rootDir } from "./helpers/server.mjs";
 
 describe("上传链路与磁盘卫生", () => {
   let s;
@@ -18,6 +19,59 @@ describe("上传链路与磁盘卫生", () => {
 
   // 用统一的只读查询（内部按 Node 版本选 node:sqlite / better-sqlite3），避免测试受 ABI 影响
   const refsOf = (key) => sqliteGet(path.join(s.dataDir, "filesync.db"), "SELECT refs FROM files WHERE key = ?", key)?.refs;
+
+  it("同名、同大小、同前缀的大文件需要完整摘要，尾部变化时重新上传", async () => {
+    const service = s.srv.uploads;
+    const data = Buffer.alloc(1024 * 1024 + 1, 21);
+    const name = "revision.bin";
+    const first = await uploadDirect(s, name, data);
+    const file = first.json.msg.file;
+    const input = { name, size: data.length, device: device(), firstChunkSha256: file.fp, canVerifyDigest: true };
+    const probe = await service.init(input);
+    expect(probe.res.needsDigest).toBe(true);
+    expect(refsOf(file.key)).toBe(1);
+    data[data.length - 1]++;
+    const changed = await service.init({ ...input, sha256: createHash("sha256").update(data).digest("hex") });
+    expect(changed.res.existed).toBe(false);
+    const same = await service.init({ ...input, sha256: file.sha256 });
+    expect(same.res.msg.file.key).toBe(file.key);
+    expect(refsOf(file.key)).toBe(2);
+  });
+
+  it("分片长度和磁盘长度复核，修复分片后并发完成与重试只广播一次", async () => {
+    const service = s.srv.uploads;
+    const input = { name: "short.dat", size: 1024 * 1024 + 4, device: device() };
+    const { uploadId, chunkSize } = (await service.init(input)).res;
+    expect((await service.chunk(uploadId, 0, Buffer.alloc(10))).ok).toBe(false);
+    expect((await service.chunk(uploadId, 1, Buffer.alloc(3))).ok).toBe(false);
+    expect((await service.chunk(uploadId, 1, Buffer.alloc(5))).ok).toBe(false);
+    await service.chunk(uploadId, 0, Buffer.alloc(chunkSize));
+    await service.chunk(uploadId, 1, Buffer.alloc(4));
+    fs.truncateSync(path.join(s.uploadDir, uploadId, "1.part"), 2);
+    expect((await service.complete(uploadId)).ok).toBe(false);
+    await service.chunk(uploadId, 1, Buffer.alloc(4));
+    let broadcasts = 0;
+    const off = s.srv.engine.events.on("message", () => { broadcasts++; });
+    try {
+      const [a, b] = await Promise.all([service.complete(uploadId), service.complete(uploadId)]);
+      expect(a.ok).toBe(true);
+      expect(b.res.msg.id).toBe(a.res.msg.id);
+      expect((await service.complete(uploadId)).res.msg.id).toBe(a.res.msg.id);
+      expect(broadcasts).toBe(1);
+      expect(refsOf(a.res.msg.file.key)).toBe(1);
+      expect(fs.statSync(path.join(s.uploadDir, a.res.msg.file.key)).size).toBe(input.size);
+    } finally { off(); }
+  });
+
+  it("续传时文件发生变化就重新创建会话", async () => {
+    const service = s.srv.uploads;
+    const input = { name: "modified.dat", size: 12, device: device(), lastModified: 1, verifyResume: true };
+    const { uploadId } = (await service.init(input)).res;
+    await service.chunk(uploadId, 0, Buffer.alloc(12));
+    const next = await service.init({ ...input, uploadId, lastModified: 2, sha256: createHash("sha256").update(Buffer.alloc(12)).digest("hex") });
+    expect(next.res.uploadId === uploadId).toBe(false);
+    expect(next.res.done).toEqual([]);
+  });
 
   it("同一文件直传两次：两条消息共享一个物理文件，refs=2", async () => {
     const body = Buffer.from("same content uploaded twice");
@@ -214,7 +268,7 @@ describe("上传链路与磁盘卫生", () => {
     expect(dup.json.msg.file.key).toBe(a.json.msg.file.key);
   });
 
-  it("断点续传：同名同大小复用 uploadId 并返回已完成分片", async () => {
+  it("断点续传：校验分片摘要后复用 uploadId 并返回已完成分片", async () => {
     const data = Buffer.alloc(2.5 * 1024 * 1024, 7); // 3 片
     const init1 = await (
       await fetch(s.base + "/api/upload/init", {
@@ -233,11 +287,12 @@ describe("上传链路与磁盘卫生", () => {
       await fetch(s.base + "/api/upload/init", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: "resume.bin", size: data.length, device: device(), uploadId: init1.uploadId }),
+        body: JSON.stringify({ name: "resume.bin", size: data.length, device: device(), verifyResume: true, sha256: createHash("sha256").update(data).digest("hex"), uploadId: init1.uploadId }),
       })
     ).json();
     expect(init2.uploadId).toBe(init1.uploadId);
     expect(init2.done).toEqual([0]);
+    expect(init2.chunkHashes[0]).toBe(createHash("sha256").update(data.subarray(0, init1.chunkSize)).digest("hex"));
   });
 
   it("秒传：同 sha 不同设备 → existed=true，新增消息引用同一物理文件（refs 递增）", async () => {
@@ -420,6 +475,56 @@ describe("直传阈值（directUpload）", () => {
       expect(health.limits.directUpload).toBe(1024 * 1024);
     } finally {
       await s.stop();
+    }
+  });
+});
+
+describe("附件生命周期", () => {
+  it("历史裁剪后保留附件，过期后只回收无引用文件", async () => {
+    const server = await startServer({ config: { historyLimit: 1, autoCleanup: true, orphanFileRetentionDays: 2 } });
+    try {
+      const old = await uploadDirect(server, "old.bin", Buffer.from("old"));
+      const keep = await uploadDirect(server, "new.bin", Buffer.from("new"));
+      const service = server.srv.uploads;
+      await service.sweep(Date.now() + 86400000);
+      expect(service.filePath(old.json.msg.file.key)).toBeTruthy();
+      await service.sweep(Date.now() + 3 * 86400000);
+      expect(service.filePath(old.json.msg.file.key)).toBe(null);
+      expect(service.filePath(keep.json.msg.file.key)).toBeTruthy();
+    } finally { await server.stop(); }
+  });
+});
+
+describe("上传恢复", () => {
+  it("SQLite 重启后保留封面与分片，完成后再次重启仍可返回原消息", async () => {
+    const tmp = fs.mkdtempSync(path.join(rootDir, "_dev", "test-tmp", "resume-"));
+    const open = () => {
+      const store = makeSqliteStore(path.join(tmp, "db.sqlite"));
+      const engine = new SyncEngine(store);
+      const service = new UploadService({ engine, store, uploadDir: path.join(tmp, "files") });
+      return { engine, service };
+    };
+    let state = open();
+    try {
+      const data = Buffer.from("video");
+      const cover = await state.service.saveCover(Buffer.from("cover"));
+      const input = { name: "movie.mp4", size: data.length, device: device(), verifyResume: true };
+      const { uploadId } = (await state.service.init({ ...input, coverKey: cover.coverKey })).res;
+      await state.service.chunk(uploadId, 0, data);
+      await state.engine.close();
+      state = open();
+      const sha256 = createHash("sha256").update(data).digest("hex");
+      const resumed = await state.service.init({ ...input, uploadId, sha256 });
+      expect(resumed.res.chunkHashes[0]).toBe(sha256);
+      const result = await state.service.complete(uploadId);
+      expect(result.res.msg.file.cover).toContain(cover.coverKey);
+      await state.engine.close();
+      state = open();
+      expect((await state.service.complete(uploadId)).res.msg.id).toBe(result.res.msg.id);
+      expect((await state.engine.listMessages()).length).toBe(1);
+    } finally {
+      await state.engine.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

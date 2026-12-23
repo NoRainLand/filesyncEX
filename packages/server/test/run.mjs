@@ -2,8 +2,8 @@
  * 测试入口：进程内顺序跑 packages/server/test/*.test.mjs（见 helpers/testkit.mjs 说明）。
  * 用法：node test/run.mjs [过滤关键字]
  *
- * 需要 better-sqlite3 原生模块的用例（引用计数 / 上传链路）在当前 Node ABI 不匹配时**自动跳过**并提示，
- * 其余用例照常运行 —— 这样在任意 Node 版本下 `pnpm test` 都有意义（完整的 sqlite 用例请在 Node 18 下跑，见 .nvmrc）。
+ * 需要 SQLite 的用例在没有可用驱动时**自动跳过**并提示，
+ * 其余用例照常运行 —— 这样在任意 Node 版本下 `pnpm test` 都有意义（完整的 sqlite 用例请在 Node 24 下跑，见 .nvmrc）。
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -33,7 +33,7 @@ function sqliteAvailable() {
   }
 }
 
-const NEEDS_SQLITE = ["core-store.test.mjs", "upload.test.mjs"];
+const NEEDS_SQLITE = ["reliability.test.mjs", "core-store.test.mjs", "upload.test.mjs"];
 const hasSqlite = sqliteAvailable();
 const skipped = [];
 const files = fs
@@ -51,9 +51,9 @@ const files = fs
 
 if (skipped.length > 0) {
   console.warn(
-    `⚠ 跳过需 better-sqlite3 的用例：${skipped.join(", ")}\n` +
+    `⚠ 跳过需 SQLite 的用例：${skipped.join(", ")}\n` +
       `  原因：原生模块与当前 Node ${process.version}（ABI ${process.versions.modules}）不匹配。\n` +
-      `  在 Node 18 下运行可执行全部用例（仓库根 .nvmrc）：nvm use && pnpm rebuild better-sqlite3\n`
+      `  在 Node 24 下运行可执行全部用例（仓库根 .nvmrc）：nvm use\n`
   );
 }
 if (files.length === 0) {

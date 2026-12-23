@@ -48,6 +48,7 @@
 | GET | `/api/msgs` | 消息历史（REST 兜底） |
 | POST | `/api/upload/init` | 分片上传：初始化（返回分片参数 / 秒传） |
 | POST | `/api/upload/chunk/:uploadId/:index` | 分片上传：提交一个分片（二进制） |
+| DELETE | `/api/upload/:uploadId?msgId=…` | 取消匹配的未完成会话并清理分片 |
 | POST | `/api/upload/complete/:uploadId` | 分片上传：完成（组装 + 广播文件消息） |
 | POST | `/api/upload/direct` | 小文件（≤8 MiB）直接上传 |
 | POST | `/api/upload/cover` | 视频封面图上传 |
@@ -58,8 +59,8 @@
 | POST | `/api/sys/autostart` | 开机自启开关（仅打包 exe + Windows，**需令牌**） |
 | GET | `/api/sys/autostart` | 查询开机自启状态（**需令牌**） |
 | POST | `/api/sys/shutdown` | 关闭服务器（**需令牌**） |
-| POST | `/api/sys/reset` | 清空全部消息与文件（**需令牌**） |
-| GET | `/api/data/export` | 导出全部数据为 zip（**需令牌**，流式） |
+| POST | `/api/sys/reset` | 清空全部消息与文件（**需令牌**），传输或备份期间返回 409 |
+| GET | `/api/data/export` | 流式导出 ZIP，按需使用 ZIP64（**需令牌**），重复导出返回 409 |
 | GET | `/api/app/download` | 下载服务器本体 exe（仅打包模式，**需令牌**） |
 
 ---
@@ -137,6 +138,15 @@ X-FSEX-Token: <token>
 **注意**：业务接口（上传 / 下载 / 消息 / 音频流）**不需要**令牌 —— 这是刻意设计，保证 QuickSendTool 等已有客户端无需改造。
 
 ---
+
+导出包包含 `manifest.json`、`uploads/` 下的附件以及 SQLite 快照 `filesync.db`（内存模式为 `messages.json`）。快照排除未完成的上传会话和分片。服务端在发送前检查 SQLite 快照和附件，校验失败时返回 500。
+
+导出进度与取消可通过以下接口操作。启动、查询和取消都需要管理令牌。
+
+- `POST /api/data/export/start` 返回 `id`、`name` 和 60 秒有效的单次下载凭据 `ticket`。
+- `POST /api/data/export/download` 通过表单正文提交 `id` 和 `ticket`，响应为 ZIP 流。
+- `GET /api/data/export/status/:id` 返回阶段 `phase`、附件进度 `done/total` 和已传输字节 `bytes`。完成后保留状态 60 秒。
+- `DELETE /api/data/export/:id` 取消下载并清理临时快照。
 
 ## 5. GET /api/msgs
 
@@ -217,12 +227,13 @@ Content-Type: application/octet-stream
 }
 ```
 
-> **秒传**：若 `existed === true`，文件已存在，直接结束，服务器已广播文件消息。
-> **断点续传**：带上次 `uploadId`（且 `name`/`size` 一致）→ 复用会话，用 `done` 跳过已传分片。
+> **秒传** 支持二次确认的客户端发送 `canVerifyDigest: true` 和 `firstChunkSha256`（前 1 MiB 的 SHA-256）。收到 `needsDigest: true` 后带整文件 `sha256` 重新初始化。只有 `existed: true` 才能直接使用返回的 `msg`。
+>
+> **续传** 首次可传 `lastModified`（毫秒）。续传时再提供 `uploadId`、`verifyResume: true` 和整文件 `sha256`。逐一比对 `chunkHashes` 中以分片编号为键的摘要，跳过相同分片。每片字节数必须等于 `min(chunkSize, size - index * chunkSize)`。完成请求可用同一 ID 在 24 小时内重试。
 
 #### ② POST /api/upload/chunk/:uploadId/:index
 
-请求体 = **第 index 个分片的原始二进制**（每片 ≤ `init` 返回的 `chunkSize`，最后一片可不足）。
+请求体 = **第 index 个分片的原始二进制**（非末片须等于 `chunkSize`，末片须等于剩余长度）。
 
 ```
 POST /api/upload/chunk/0e1f2a3b-.../3
@@ -303,7 +314,8 @@ POST /api/upload/complete/0e1f2a3b-...
 
 - 地址：`ws://<host>:<port>/ws`
 - 连上后先发 `hello`（携带 device），服务器回 `welcome`（含历史消息与在线设备）。
-- 发送文本/代码：发 `send` 帧（`kind` 为 `text`/`code`，`id` 由服务端补全），服务端广播 `add` 帧。
+- 发送文本或代码时，`send` 帧可带顶层 `id`（UUID）。省略时由服务端生成 ID。`welcome.ack=true` 表示支持发送确认，带 ID 的请求会收到 `{"type":"ack","id":"…","ok":true}` 或 `ok:false`。
+- 重试时复用同一 ID，服务端只广播一次 `add`。删除或历史裁剪后保留约 24 小时的去重记录。`welcome.generation` 标识数据版本。版本变化或收到 `welcome.reset=true` 时应清空本地历史和待发队列。
 - 心跳：客户端每 30s 发 `ping`，服务端回 `pong`。
 
 ```jsonc

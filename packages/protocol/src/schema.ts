@@ -46,11 +46,8 @@ export const FileMeta = z.object({
   sha256: z.string().optional(),
   /** 首片摘要（与 size 一起用于秒传快速判定；服务端落库时写入） */
   fp: z.string().optional(),
-  /**
-   * 音频波形峰值（0~100 的整数数组，按时间顺序）。
-   * 服务端上传后解码音频算出（本来就要解码：播放走 /api/stream 转码），前端据此画真实频谱条；
-   * 缺失时前端回退到占位波形（老消息兼容）。
-   */
+  /** 音频振幅包络，按时间排列，范围 0~100。 */
+  waveVersion: z.number().int().optional(),
   peaks: z.array(z.number().int().min(0).max(100)).max(2000).optional(),
   /** 音频时长（秒，用于波形定位与显示） */
   dur: z.number().nonnegative().optional(),
@@ -90,19 +87,12 @@ export const UploadInitReq = z.object({
   name: z.string().min(1),
   size: z.number().int().nonnegative(),
   mime: z.string().optional(),
-  /**
-   * 整文件 sha256（可选）。
-   * 客户端**不再计算**整文件摘要 —— 纯 JS 的 SHA-256 在浏览器里单核只有 ~100 MB/s，
-   * 500 MB 文件要 5~7 秒，而这段等待正好落在「上传进度 0%」上，是体感卡顿的主因。
-   * 真正的整文件摘要由服务端在组装分片时流式算出（它本来就要读一遍全部数据），并作为文件 key 与 sha256 元数据。
-   * 该字段仅保留给旧客户端/脚本调用；服务端**不再**用它校验内容。
-   */
+  /** 候选命中时确认整文件内容，组装时再次校验。 */
   sha256: z.string().optional(),
-  /**
-   * 文件特征值：**文件前 1 MiB 的标准 SHA-256**（客户端与服务端算法完全一致）。
-   * 服务端用「特征值 + 文件大小 + 文件名」判定秒传，因此客户端只需读 1 MiB 就能命中秒传。
-   * 前 1 MiB 是固定的，与分片大小（directUpload / chunkSize）无关，两条上传路径都能对上。
-   */
+  lastModified: z.number().int().optional(),
+  verifyResume: z.boolean().optional(),
+  canVerifyDigest: z.boolean().optional(),
+  /** 仅用于筛选候选，文件超过 1 MiB 时不能单独决定秒传。 */
   firstChunkSha256: z.string().optional(),
   /**
    * 本机预生成的消息 id（可选）。
@@ -126,6 +116,9 @@ export const UploadInitRes = z.object({
   done: z.array(z.number().int().nonnegative()),
   /** 秒传命中时 true（文件已存在，无需上传） */
   existed: z.boolean().default(false),
+  needsDigest: z.boolean().optional(),
+  chunkHashes: z.record(z.string(), z.string()).optional(),
+  msg: MsgData.optional(),
   /** 秒传命中时的附件 */
   file: FileMeta.optional(),
 });
@@ -148,7 +141,7 @@ export const ClientFrame = z.discriminatedUnion("type", [
   /** 客户端上报设备身份 */
   z.object({ type: z.literal("hello"), device: DeviceInfo }),
   /** 客户端发送一条消息（text / code；文件类走 HTTP 分片上传） */
-  z.object({ type: z.literal("send"), msg: MsgInput }),
+  z.object({ type: z.literal("send"), id: z.string().uuid().optional(), msg: MsgInput }),
   /** 删除消息 */
   z.object({ type: z.literal("del"), id: z.string() }),
   /** 修改昵称 */
@@ -159,14 +152,15 @@ export const ClientFrame = z.discriminatedUnion("type", [
 /** 手写联合类型（勿改回 z.infer：部分 TS 版本对 zod v4 discriminatedUnion 的 infer 会退化为 unknown）。改 schema 时需同步此处 */
 export type ClientFrame =
   | { type: "hello"; device: DeviceInfo }
-  | { type: "send"; msg: MsgInput }
+  | { type: "send"; id?: string; msg: MsgInput }
   | { type: "del"; id: string }
   | { type: "rename"; name: string }
   | { type: "ping" };
 
 export const ServerFrame = z.discriminatedUnion("type", [
   /** 连接欢迎：自身设备 + 全量历史 + 在线设备 */
-  z.object({ type: z.literal("welcome"), self: DeviceInfo, msgs: z.array(MsgData), peers: z.array(DeviceInfo) }),
+  z.object({ type: z.literal("welcome"), ack: z.boolean().optional(), generation: z.string().optional(), reset: z.boolean().optional(), self: DeviceInfo, msgs: z.array(MsgData), peers: z.array(DeviceInfo) }),
+  z.object({ type: z.literal("ack"), id: z.string(), ok: z.boolean() }),
   /** 新增/广播消息 */
   z.object({ type: z.literal("add"), msg: MsgData }),
   /** 消息更新（如补充视频封面），广播 */
@@ -184,7 +178,8 @@ export const ServerFrame = z.discriminatedUnion("type", [
 ]);
 /** 手写联合类型（勿改回 z.infer：部分 TS 版本对 zod v4 discriminatedUnion 的 infer 会退化为 unknown）。改 schema 时需同步此处 */
 export type ServerFrame =
-  | { type: "welcome"; self: DeviceInfo; msgs: MsgData[]; peers: DeviceInfo[] }
+  | { type: "welcome"; ack?: boolean; generation?: string; reset?: boolean; self: DeviceInfo; msgs: MsgData[]; peers: DeviceInfo[] }
+  | { type: "ack"; id: string; ok: boolean }
   | { type: "add"; msg: MsgData }
   | { type: "update"; msg: MsgData }
   | { type: "del"; id: string }

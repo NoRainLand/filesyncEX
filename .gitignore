@@ -32,7 +32,7 @@ bt.err
 
 # 附加工具（QuickSendTool 已改为 GitHub releases 分发，不再内置）
 
-# 测试临时脚本 / 临时目录（正式测试已迁到 packages/server/test/，随仓库提交）
+# 测试临时脚本 / 临时目录
 *.tmp
 tmp_log_append.md
 .exetest/
@@ -45,5 +45,7 @@ _dev/
 .DS_Store
 Thumbs.db
 
-# 测试文件夹
+# 本地测试目录
+/packages/web/test/
+/packages/server/test/
 TestRes

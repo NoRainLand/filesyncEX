@@ -1,6 +1,6 @@
 {
   "name": "@filesyncex/server",
-  "version": "6.6.3",
+  "version": "6.7.0",
   "private": true,
   "license": "GPL-2.0-or-later",
   "type": "module",
@@ -18,10 +18,10 @@
     "@audio/decode-vorbis": "^1.2.3",
     "@filesyncex/core": "workspace:*",
     "@filesyncex/protocol": "workspace:*",
-    "better-sqlite3": "^11.10.0",
     "express": "^4.19.2",
     "ws": "^8.18.0",
-    "zod": "^4.0.0"
+    "zod": "^4.0.0",
+    "yazl": "^3.3.1"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.11",
@@ -29,6 +29,10 @@
     "@types/node": "^20.14.0",
     "@types/ws": "^8.5.12",
     "tsx": "^4.19.0",
-    "typescript": "^5.5.4"
+    "typescript": "^5.5.4",
+    "@types/yazl": "^3.3.1"
+  },
+  "optionalDependencies": {
+    "better-sqlite3": "^11.10.0"
   }
 }

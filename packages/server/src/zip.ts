@@ -1,159 +1,73 @@
 import fs from "node:fs";
+import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import type { Writable } from "node:stream";
+import { ZipFile } from "yazl";
+import type { SyncEngine } from "@filesyncex/core";
+import { APP_VERSION } from "./version.js";
 
-/** 最小 STORE（无压缩）ZIP 流式生成器：零依赖、pkg 打包友好。用于数据导出备份。
- *  流式写出（本地头 → 数据 → 中央目录 → EOCD），数据目录多大都不整块进内存。 */
-const CRC_TABLE = (() => {
-  const t = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t[n] = c >>> 0;
-  }
-  return t;
-})();
+import type { SnapshotState } from "./snapshot.js";
+export type Snapshot = (destination: string, signal: AbortSignal) => SnapshotState | Promise<SnapshotState>;
 
-/** 增量 CRC-32（跨多次 update 保持状态，供流式写入使用） */
-class Crc32 {
-  private c = 0xffffffff;
-  update(buf: Buffer): void {
-    let c = this.c;
-    for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
-    this.c = c;
-  }
-  digest(): number {
-    return (this.c ^ 0xffffffff) >>> 0;
-  }
-}
-
-interface Entry {
-  name: Buffer;
-  crc: number;
-  size: number;
-  offset: number;
-}
-
-/** STORE 方式：数据长度=压缩长度。flags bit 11 = 文件名 UTF-8（否则 Windows 按本地编码解压，中文乱码） */
-const FLAGS = 0x0800;
-
-/** 把 Buffer 写进流，等待该块真正写出（回调），保证顺序与背压 */
-function writeChunk(out: Writable, buf: Buffer): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    out.write(buf, (e) => (e ? reject(e) : resolve()));
-  });
-}
-
-/**
- * 流式 zip 写入器。
- * 用法：`const z = new ZipWriter(res); await z.addBuffer(...); await z.addFile(...); await z.finish();`
- */
-export class ZipWriter {
-  private out: Writable;
-  private entries: Entry[] = [];
-  private offset = 0;
-  private started = false;
-
-  constructor(out: Writable) {
-    this.out = out;
-  }
-
-  /** 写入一个 Buffer（如数据库快照） */
-  async addBuffer(path: string, data: Buffer): Promise<void> {
-    const name = Buffer.from(path, "utf8");
-    const offset = this.offset;
-    const crc = new Crc32();
-    crc.update(data);
-    const header = Buffer.alloc(30);
-    header.writeUInt32LE(0x04034b50, 0);
-    header.writeUInt16LE(20, 4);
-    header.writeUInt16LE(FLAGS, 6);
-    header.writeUInt16LE(0, 8); // method 0 = store
-    header.writeUInt32LE(crc.digest(), 14);
-    header.writeUInt32LE(data.length, 18);
-    header.writeUInt32LE(data.length, 22);
-    header.writeUInt16LE(name.length, 26);
-    await writeChunk(this.out, header);
-    await writeChunk(this.out, name);
-    await writeChunk(this.out, data);
-    this.offset += 30 + name.length + data.length;
-    this.entries.push({ name, crc: crc.digest(), size: data.length, offset });
-    this.started = true;
-  }
-
-  /** 流式写入磁盘文件（边读边算 CRC 边写，不整块入内存） */
-  async addFile(path: string, filePath: string): Promise<void> {
-    const name = Buffer.from(path, "utf8");
-    const offset = this.offset;
-    const size = fs.statSync(filePath).size;
-    // 数据长度需先写入本地头，故先算 CRC（一次读盘），再流式写第二遍
-    const crc = new Crc32();
-    await new Promise<void>((resolve, reject) => {
-      const rs = fs.createReadStream(filePath, { highWaterMark: 1 << 20 });
-      rs.on("data", (chunk) => crc.update(chunk as Buffer));
-      rs.on("error", reject);
-      rs.on("end", () => resolve());
-    });
-    const header = Buffer.alloc(30);
-    header.writeUInt32LE(0x04034b50, 0);
-    header.writeUInt16LE(20, 4);
-    header.writeUInt16LE(FLAGS, 6);
-    header.writeUInt16LE(0, 8);
-    header.writeUInt32LE(crc.digest(), 14);
-    header.writeUInt32LE(size, 18);
-    header.writeUInt32LE(size, 22);
-    header.writeUInt16LE(name.length, 26);
-    await writeChunk(this.out, header);
-    await writeChunk(this.out, name);
-    await new Promise<void>((resolve, reject) => {
-      const rs = fs.createReadStream(filePath, { highWaterMark: 1 << 20 });
-      rs.on("error", reject);
-      rs.on("data", (chunk) => {
-        const buf = chunk as Buffer;
-        if (!this.out.write(buf)) {
-          rs.pause();
-          this.out.once("drain", () => rs.resume());
-        }
-      });
-      rs.on("end", () => resolve());
-    });
-    this.offset += 30 + name.length + size;
-    this.entries.push({ name, crc: crc.digest(), size, offset });
-    this.started = true;
-  }
-
-  /** 写中央目录 + EOCD 并结束流 */
-  async finish(): Promise<void> {
-    if (this.started) {
-      for (const e of this.entries) {
-        const c = Buffer.alloc(46);
-        c.writeUInt32LE(0x02014b50, 0);
-        c.writeUInt16LE(20, 4); // version made by
-        c.writeUInt16LE(20, 6); // version needed
-        c.writeUInt16LE(FLAGS, 8);
-        c.writeUInt16LE(0, 10); // method
-        c.writeUInt32LE(e.crc, 16);
-        c.writeUInt32LE(e.size, 20);
-        c.writeUInt32LE(e.size, 24);
-        c.writeUInt16LE(e.name.length, 28);
-        c.writeUInt32LE(e.offset, 42);
-        await writeChunk(this.out, c);
-        await writeChunk(this.out, e.name);
-        this.offset += 46 + e.name.length;
-      }
+/** 先固定快照和附件，清理或删除消息时仍可读完本次归档。 */
+export async function exportBackup(out: Writable, directory: string, engine: SyncEngine, snapshot?: Snapshot, progress?: (done: number, total: number, bytes: number) => void): Promise<void> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  out.once("close", abort);
+  const staging = await fs.promises.mkdtemp(path.join(directory, ".export-"));
+  const database = path.join(staging, "filesync.db");
+  try {
+    const state = await snapshot?.(database, controller.signal);
+    const messages = state ? undefined : await engine.listMessages();
+    const files: SnapshotState["files"] = state?.files ?? (await fs.promises.readdir(directory, { withFileTypes: true }))
+      .filter(entry => entry.isFile() && !entry.name.startsWith(".tmp-"))
+      .map(entry => ({ key: entry.name, size: null }));
+    async function pin(file: SnapshotState["files"][number]) {
+      const { key, size } = file;
+      if (key !== path.basename(key)) throw new Error("附件名称无效");
+      const source = path.join(directory, key);
+      const stat = await fs.promises.lstat(source);
+      if (!stat.isFile() || (size !== null && stat.size !== size)) throw new Error("附件大小异常：" + key);
+      file.size = stat.size;
+      const pinned = path.join(staging, key);
+      try { await fs.promises.link(source, pinned); }
+      catch { await fs.promises.copyFile(source, pinned, fs.constants.COPYFILE_EXCL); }
     }
-    const e = Buffer.alloc(22);
-    e.writeUInt32LE(0x06054b50, 0);
-    e.writeUInt16LE(this.entries.length, 8);
-    e.writeUInt16LE(this.entries.length, 10);
-    e.writeUInt32LE(this.offset - this.centralStart(), 12);
-    e.writeUInt32LE(this.centralStart(), 16);
-    await writeChunk(this.out, e);
-    await new Promise<void>((resolve) => this.out.end(resolve));
-  }
-
-  /** 中央目录起始偏移 = 最后一条数据的结束位置（无条目时为 0） */
-  private centralStart(): number {
-    const last = this.entries[this.entries.length - 1];
-    return last ? last.offset + 30 + last.name.length + last.size : 0;
+    progress?.(0, files.length, 0);
+    for (let i = 0; i < files.length; i += 8) {
+      controller.signal.throwIfAborted();
+      const batch = await Promise.allSettled(files.slice(i, i + 8).map(pin));
+      for (const result of batch) if (result.status === "rejected") throw result.reason;
+      progress?.(Math.min(i + 8, files.length), files.length, 0);
+    }
+    controller.signal.throwIfAborted();
+    const archive = new ZipFile();
+    archive.on("error", error => out.destroy(error));
+    const options = { compress: false };
+    // 按归档顺序打开流，避免一次性对全部文件再次发起 stat 和打开请求。
+    function addFile(source: string, name: string, size: number) {
+      archive.addReadStreamLazy(name, { ...options, size }, callback => {
+        const stream = fs.createReadStream(source, { signal: controller.signal });
+        stream.once("error", error => out.destroy(error));
+        callback(null, stream);
+      });
+    }
+    if (state) addFile(database, "filesync.db", (await fs.promises.stat(database)).size);
+    else archive.addBuffer(Buffer.from(JSON.stringify(messages)), "messages.json", options);
+    for (const { key, size } of files) addFile(path.join(staging, key), "uploads/" + key, size!);
+    const manifest = { version: APP_VERSION, createdAt: new Date(), messages: state?.messages ?? messages?.length, attachments: files.length };
+    archive.addBuffer(Buffer.from(JSON.stringify(manifest)), "manifest.json", options);
+    let bytes = 0;
+    const transfer = pipeline(archive.outputStream, out);
+    if (progress) archive.outputStream.on("data", chunk => {
+      bytes += chunk.length;
+      progress(files.length, files.length, bytes);
+    });
+    archive.end();
+    await transfer;
+  } finally {
+    controller.abort();
+    out.off("close", abort);
+    await fs.promises.rm(staging, { recursive: true, force: true, maxRetries: 3 });
   }
 }

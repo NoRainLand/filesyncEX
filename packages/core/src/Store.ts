@@ -7,6 +7,9 @@ export interface UploadSession {
   size: number;
   mime?: string;
   sha256?: string;
+  coverKey?: string;
+  firstChunkSha256?: string;
+  lastModified?: number;
   /** 客户端预生成的消息 id：组装完成后沿用，便于客户端认领上传占位卡 */
   msgId?: string;
   chunkSize: number;
@@ -18,7 +21,7 @@ export interface UploadSession {
 
 /**
  * 存储抽象（Store 接口）。
- * 具体实现：SqliteStore（better-sqlite3，默认）/ MemoryStore（内存，测试/降级）。
+ * 具体实现：SqliteStore（默认）/ MemoryStore（内存，测试/降级）。
  * server/core 只依赖此接口，不感知底层数据库，从而隔离原生模块在 pkg 打包时的差异。
  */
 /**
@@ -28,16 +31,34 @@ export interface UploadSession {
  * （实测写入 `name\0 123` 读回只有 `name`），索引列与查找键就对不上了，秒传会静默失效。
  * `\u0001`（SOH）同样不可能出现在文件名里，且 SQLite 读写无损。
  *
- * 为什么带上特征值：只用「文件名 + 大小」时，**同名同大小的不同内容**会被判成同一文件、
- * 直接复用已有物理文件（用户拿到错文件）。带上「前 1 MiB 的 SHA-256」后这类误判消失，
- * 而客户端本来就要读这 1 MiB 算特征值（~20 ms），**不增加任何成本**。
- * 见 Store.getFileByNameSize —— 秒传判定不用整文件摘要，客户端无需先算完整文件哈希。
+ * 前缀只筛选候选文件，大文件秒传还需核对完整摘要。
  */
 export function nameSizeKey(name: string, size: number, fp?: string): string {
   return `${name}\u0001${size}\u0001${fp ?? ""}`;
 }
 
+export function fileKeys(msg: MsgDataT): string[] {
+  const keys = new Set<string>();
+  if (msg.file?.key) keys.add(msg.file.key);
+  const cover = msg.file?.cover?.match(/\/api\/file\/([^/]+)$/)?.[1];
+  if (cover) {
+    try { keys.add(decodeURIComponent(cover)); } catch { /* 旧数据中的无效 URL */ }
+  }
+  return [...keys];
+}
+
 export interface Store {
+  /** 同步提交后才能广播；返回被历史上限裁掉的消息 ID。 */
+  commitMessage(msg: MsgDataT, limit: number, uploadId?: string, cover?: FileMetaT): string[];
+  attachCover(msg: MsgDataT, cover: FileMetaT): boolean;
+  deleteMessage(id: string): string[] | undefined;
+  findMessage(id: string): MsgDataT | undefined;
+  wasRemoved(id: string): boolean;
+  isReferenced(key: string): boolean;
+  takeOrphans(before: number, maxBytes: number, protectedKeys: Set<string>): string[];
+  completedMessage(uploadId: string): MsgDataT | undefined;
+  expireCompleted(before: number): void;
+  resumeUpload(session: UploadSession): void;
   init(): Promise<void>;
 
   /* ----- 消息 ----- */
@@ -55,7 +76,8 @@ export interface Store {
   getUpload(uploadId: string): Promise<UploadSession | undefined>;
   /** 列出全部上传会话（磁盘卫生清理用：判断会话目录是否已废弃） */
   listUploads(): Promise<UploadSession[]>;
-  addUploadChunk(uploadId: string, index: number): Promise<void>;
+  chunkDigests(uploadId: string): Map<number, string>;
+  addUploadChunk(uploadId: string, index: number, digest?: string): Promise<void>;
   listUploadChunks(uploadId: string): Promise<number[]>;
   removeUpload(uploadId: string): Promise<void>;
 
@@ -66,14 +88,7 @@ export interface Store {
    */
   createFile(key: string, meta: FileMetaT): Promise<boolean>;
   getFileBySha(sha: string): Promise<FileMetaT | undefined>;
-  /**
-   * 按「文件名 + 大小 + 内容特征值（前 1 MiB 的 SHA-256）」找已有文件 —— 秒传快速判定专用。
-   *
-   * 为什么不用整文件摘要：客户端算整文件 SHA-256 太慢
-   * （浏览器无原生流式 SHA-256，纯 JS 单核 ~100 MB/s，500 MB 要 5~7 秒，多 Worker 并行也只有 1.1 倍收益），
-   * 而这段等待正好显示为「上传进度 0%」。只读前 1 MiB（~20 ms）即可判定，
-   * 内容特征值保证「同名同大小但内容不同」不会误命中；整文件摘要仍由服务端组装时流式计算并作为文件 key。
-   */
+  /** 查找待核对完整摘要的候选文件。 */
   getFileByNameSize(name: string, size: number, fp?: string): Promise<FileMetaT | undefined>;
   getFile(key: string): Promise<FileMetaT | undefined>;
   /** 登记「消息 msgId 引用了文件 key」（refs+1）；同一 msgId 重复登记不重复计数 */

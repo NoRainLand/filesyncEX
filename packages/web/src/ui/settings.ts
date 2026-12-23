@@ -1,0 +1,47 @@
+import { html, nothing } from "lit";
+import type { FilesyncApp } from "../app.js";
+import { fmtLimitBytes } from "../api.js";
+import { I_LINK } from "./icons.js";
+
+export function renderSettings(app: FilesyncApp) {
+  const wsUrl = app.httpUrl.replace(/^https?:/, location.protocol === "https:" ? "wss:" : "ws:") + "/ws";
+  return html`<div class="settings">
+    <!-- 连接 -->
+    <p class="st-sec">${app.t("st_conn")}</p>
+    <div class="st-conn"><span class="dot ${app.connState}"></span><b style="color:var(${app.connState === "connected" ? "--primary" : app.connState === "connecting" ? "--warn" : "--danger"})">${app.connState === "connected" ? app.t("connected") : app.connState === "connecting" ? app.t("connecting") : app.t("disconnected")}</b><span class="muted">${app.t("lan")}</span></div>
+    <p class="muted">${app.t("http_label")}<code>${app.httpUrl}</code></p>
+    <p class="muted">${app.t("ws_label")}<code>${wsUrl}</code></p>
+    <hr />
+    <!-- 昵称 -->
+    <p class="st-sec">${app.t("st_nick")}</p>
+    <p class="st-note">${app.t("st_nicknote")}</p>
+    <label>${app.t("my_nick")}
+      <input class="field" .value=${app.nick} maxlength="10" placeholder=${app.t("nick_placeholder")} @input=${(e: Event) => (app.nick = (e.target as HTMLInputElement).value.replace(/[^A-Za-z0-9_]/g, ""))} @keydown=${(e: KeyboardEvent) => { if (e.key === "Enter" && app.debounceKey("rename", 600)) app.rename(); }} />
+    </label>
+    <div class="fp-row"><span class="fp-label">${app.t("device_fp")}</span><code class="fp">${app.self?.deviceId ?? ""}</code></div>
+    ${app.limits ? html`<p class="muted">${app.t("upload_limit", { size: fmtLimitBytes(app.limits.maxFileSize), chunkMin: fmtLimitBytes(app.limits.chunkSizeMin), chunkMax: fmtLimitBytes(app.limits.chunkSizeMax) })}</p>` : nothing}
+    <hr />
+    <!-- 语言切换 -->
+    <p class="st-sec">${app.t("st_lang")}</p>
+    <div class="st-lang">
+      <label class="lang-opt"><input type="radio" name="fsex-lang" .checked=${app.lang === "zh"} @change=${() => app.setLang("zh")} />${app.t("lang_zh")}</label>
+      <label class="lang-opt"><input type="radio" name="fsex-lang" .checked=${app.lang === "en"} @change=${() => app.setLang("en")} />${app.t("lang_en")}</label>
+    </div>
+    <!-- 工具（移动端隐藏） -->
+    <div class="tool-sec">
+      <hr />
+      <p class="st-sec">${app.t("st_tool")}</p>
+      <a class="btn tool" href="https://github.com/NoRainLand/QuickSendTool/releases" target="_blank" rel="noopener">${I_LINK}${app.t("download_qst")}</a>
+      <p class="muted">${app.t("tool_note")}</p>
+    </div>
+    <!-- 关于 -->
+    <hr />
+    <p class="st-sec">${app.t("st_about")}</p>
+    <div class="st-about">
+      <p class="app-name">filesyncEX <span class="app-ver">${app.t("version")} ${app.appVer}</span></p>
+      <p class="muted">${app.t("app_desc")}</p>
+      <p class="muted">${app.t("copyright")} (C) 2026 NoRainLand</p>
+    </div>
+    <a class="btn secondary tool" href="https://github.com/NoRainLand/filesyncEX" target="_blank" rel="noopener">${I_LINK}${app.t("goto_github")}</a>
+  </div>`;
+}

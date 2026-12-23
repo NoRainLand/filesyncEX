@@ -1,6 +1,6 @@
 name: CI
 
-# 构建（tsc/vite） + 测试。Node 18 = 打包目标版本，也是 better-sqlite3 预编译 .node 的 ABI。
+# 构建（tsc/vite） + 测试。Node 24 使用内置 SQLite。
 on:
   push:
     branches: [main]
@@ -19,7 +19,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 18
+          node-version: 24
           cache: pnpm
 
       - name: 安装依赖（frozen lockfile）
@@ -30,3 +30,9 @@ jobs:
 
       - name: 运行测试（Node 内置断言 + 进程内 runner）
         run: pnpm --filter @filesyncex/server test
+
+      - name: 浏览器交互回归
+        if: hashFiles('packages/web/test/mobile.mjs') != ''
+        run: |
+          pnpm --filter @filesyncex/web exec playwright install --with-deps chromium
+          pnpm --filter @filesyncex/web test:browser
