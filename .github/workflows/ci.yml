@@ -9,7 +9,8 @@ on:
 
 jobs:
   build-test:
-    runs-on: ubuntu-latest
+    # Playwright 1.56.1 支持 Ubuntu 24.04，尚不支持 26.04 的 Chromium 依赖安装。
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
