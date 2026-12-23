@@ -1,3 +1,4 @@
+import { EdgePull } from "./controllers/edgePull.js";
 import { renderSettings } from "./ui/settings.js";
 import { PreviewGestures } from "./controllers/preview.js";
 import { Timeline } from "./controllers/timeline.js";
@@ -41,6 +42,7 @@ export class FilesyncApp extends LitElement {
 
   msgs: MsgDataT[] = [];
   visibleCount = 80;
+  private edgePull = new EdgePull();
   timeline = new Timeline(() => this.requestUpdate());
   private rowObserver = new MutationObserver(records => {
     for (const record of records) {
@@ -264,7 +266,10 @@ export class FilesyncApp extends LitElement {
     window.addEventListener("online", this.online);
     window.addEventListener("resize", this.onResize);
     window.addEventListener("click", this.onDocClick);
-    // 主界面任何位置滚轮都转发到滚动容器（桌面 .container / 移动 .list）
+    this.addEventListener("touchstart", this.edgePull.start, { passive: true });
+    this.addEventListener("touchmove", this.edgePull.move, { passive: true });
+    this.addEventListener("touchend", this.edgePull.release);
+    this.addEventListener("touchcancel", this.edgePull.release);
     this.addEventListener("wheel", this.onHostWheel, { passive: false });
     window.addEventListener("pointermove", this.onPressMove, { passive: true });
     window.addEventListener("pointerup", this.cancelPress);
@@ -281,6 +286,11 @@ export class FilesyncApp extends LitElement {
     window.removeEventListener("popstate", this.onPreviewHistory);
     window.removeEventListener("resize", this.onResize);
     window.removeEventListener("click", this.onDocClick);
+    this.removeEventListener("touchstart", this.edgePull.start);
+    this.removeEventListener("touchmove", this.edgePull.move);
+    this.removeEventListener("touchend", this.edgePull.release);
+    this.removeEventListener("touchcancel", this.edgePull.release);
+    this.edgePull.release();
     this.removeEventListener("wheel", this.onHostWheel);
     window.removeEventListener("pointermove", this.onPressMove);
     window.removeEventListener("pointerup", this.cancelPress);
@@ -305,6 +315,7 @@ export class FilesyncApp extends LitElement {
     super.disconnectedCallback();
   }
   private onResize = (): void => {
+    this.edgePull.release();
     this.cancelPress();
     this.closeDelBubble();
     this.requestUpdate();
@@ -413,7 +424,7 @@ export class FilesyncApp extends LitElement {
   private onPressMove = (event: PointerEvent): void => {
     const press = this.press;
     if (!press || event.pointerId !== press.pointer) return;
-    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) this.cancelPress();
+    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) >= 5) this.cancelPress();
   };
 
   private cancelPress = (): void => {
@@ -968,7 +979,9 @@ export class FilesyncApp extends LitElement {
         }} />
       </section>
 
-      <main class="list">${renderMessages(ctx(this))}</main>
+      <main class="list">
+        <div class="pull-clip"><div class="list-content">${renderMessages(ctx(this))}</div></div>
+      </main>
 
       <!-- 移动端：底部输入条 -->
       <footer class="composer ${this.codeMode ? "code-mode" : ""}">
@@ -1009,7 +1022,7 @@ export class FilesyncApp extends LitElement {
       content = html`<div class="qlist">${this.uploads.length === 0 ? html`<div class="qitem-row"><div class="qname" style="color:var(--muted)">${this.t("no_upload_task")}</div></div>` : this.uploads.map((u) => html`<div class="qitem-row"><div class="qname">${ellipsizeFileName(u.name)} <small>${u.pct < 0 ? this.t("failed") : fmtSize(u.size)}</small></div><div class="qbar"><i style="width:${u.pct < 0 ? 100 : u.pct}%"></i></div><div class="qmeta"><span>${u.pct < 0 ? this.t("upload_failed") : u.pct + "%"}</span></div></div>`)}</div>`;
     } else if (s === "settings") {
       // WS 地址与 httpUrl 同源（真实局域网 IP + 端口），仅协议不同
-      content = renderSettings(this);
+      content = html`<div class="pull-clip">${renderSettings(this)}</div>`;
     } else if (s === "qr") {
       content = html`<div class="qrbox">${this.qrDataUrl ? html`<img src="${this.qrDataUrl}" alt=${this.t("qr")} />` : html`<div class="qr-loading">${this.t("qr_loading")}</div>`}</div><p>${this.t("qr_hint", { url: this.httpUrl })}</p>${this.lanIps.length ? html`<p class="muted">${this.t("qr_alt", { ips: this.lanIps.join(" / ") })}</p>` : nothing}`;
     }
