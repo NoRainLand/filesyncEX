@@ -1,7 +1,7 @@
 /**
  * 打包脚本（纯 JS）：依次构建 protocol→core→server→web→shell，再运行 pkg 生成可执行文件。
  * 产物：release/filesyncex-<版本号>.exe（Windows x64）或 filesyncex-<版本号>-linux-x64（Linux）。
- * 平台：默认按当前系统；`FSEX_TARGET=linux` 强制 Linux。
+ * 平台：默认按当前系统；`FSEX_TARGET=linux` 或 `--linux` 强制 Linux。
  */
 import { execSync } from "node:child_process";
 import path from "node:path";
@@ -12,7 +12,7 @@ const shellDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 const root = path.resolve(shellDir, "../..");
 const run = (cmd, cwd) => execSync(cmd, { cwd, stdio: "inherit" });
 // 产物带版本号：Windows filesyncex-<version>.exe / Linux filesyncex-<version>-linux-x64（版本取根 package.json）
-const isLinux = process.env.FSEX_TARGET === "linux" || process.platform === "linux";
+const isLinux = process.argv.includes("--linux") || process.env.FSEX_TARGET === "linux" || process.platform === "linux";
 const pkgTarget = isLinux ? "node24-linux-x64" : "node24-win-x64";
 const rootPkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 const version = rootPkg.version || "0.0.0";

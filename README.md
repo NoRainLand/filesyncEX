@@ -7,7 +7,7 @@
 | | |
 |---|---|
 | 版本 | `6.7.0` |
-| 语言 / 运行环境 | TypeScript；**开发请用 Node 24**（见[开发环境要求](#开发环境要求重要)），打包产物为 Windows x64 单文件 exe |
+| 语言 / 运行环境 | TypeScript；**开发请用 Node 24**（见[开发环境要求](#开发环境要求重要)），支持 Windows x64 和 Linux x64 单文件打包 |
 | 包管理 | pnpm workspace（5 包 monorepo） |
 | 授权 | GPL-2.0-or-later |
 
@@ -59,26 +59,38 @@
 
 ## 快速开始
 
-```bash
-# 安装依赖
-pnpm install
+在仓库根目录打开 PowerShell。使用 NVS 时，首次安装 Node.js 24 后，在每个新终端执行 `nvs use 24`。
 
-# 开发模式（两个终端）
-pnpm dev:web      # 前端 Vite 热更新（5173，/api 与 /ws 代理到 4100）
-pnpm dev:server   # 服务端（默认 4100，端口被占用自动向后切换）
-
-# 全量构建 / 跑测试 / 打包 exe
+```powershell
+nvs ls
+nvs add 24          # 本机尚未安装 24 时执行一次
+nvs use 24          # 切换当前终端
+node -v             # v24.x
+pnpm -v             # 10.15.0
+pnpm install --frozen-lockfile
 pnpm build
-pnpm test
-pnpm package      # 产物：release/filesyncex-<版本>.exe
+pnpm run start
 ```
 
-> 服务端默认端口 `4100`，可在 `serverConfig.json`（进程 cwd）或环境变量 `FSEX_HTTP_PORT` 修改；
-> 端口被占用时**自动向后探测空闲端口**并打印实际地址。HTTP 与 WebSocket **复用同一端口**（WS 路径 `/ws`）。
+打开终端打印的地址（默认 `http://localhost:4100`）。`pnpm run start` 读取构建产物，修改源码后先执行 `pnpm build`。日常验证可以直接运行服务，发布时再打包。
+
+需要前端热更新时，分别在两个已切换至 Node 24 的终端运行以下命令。
+
+```powershell
+# 终端 1，构建服务端及其依赖后启动，修改服务端源码后重新运行
+pnpm run dev:server
+
+# 终端 2，启动 Vite，浏览器打开 http://localhost:5173
+pnpm run dev:web
+```
+
+- `dev:server` 的配置和默认数据目录位于 `packages/server/` 下，`start` 则位于 `packages/shell/` 下。两个入口分别读取各自的 `serverConfig.json` 和 `data/`。
+- HTTP 和 WebSocket 共用端口。端口占用时服务端会自动换端口，Vite 的 `/api` 和 `/ws` 代理仍指向预设端口。若 4100 已占用，在两个终端启动前都执行 `$env:FSEX_HTTP_PORT = '4101'`，选择同一个空闲端口。
 
 ### 开发环境要求（重要）
 
-- 用 `nvm use` 切换到 Node 24，开发、CI 和打包使用同一主版本。默认使用内置 `node:sqlite`。旧版 Node 运行服务端时需要可选驱动 `better-sqlite3`。
+- 推荐 Node.js 24 和 pnpm 10.15.0，与 CI 一致。在启用 NVS 的 PowerShell 中执行 `nvs use 24`。如找不到 pnpm，可执行 `npm install -g pnpm@10.15.0`。
+- 根 `package.json` 声明 Node.js ≥ 18，打包脚本要求 ≥ 24。Node 24 默认使用内置 `node:sqlite`。旧版 Node 运行服务端时需要可选驱动 `better-sqlite3`。
 - SQLite 打开失败时默认停止启动。显式配置 `{"store":"memory"}` 可使用内存存储，设置 `FSEX_ALLOW_MEMORY_STORE=1` 允许数据库初始化失败时回退到内存。内存中的消息在服务退出时丢失。
 
 ---
@@ -303,21 +315,21 @@ release/       # 打包产物（gitignored）
 
 | 命令 | 说明 |
 |---|---|
-| `pnpm install` | 安装依赖 |
-| `pnpm dev:web` | 前端开发（Vite 热更新，5173） |
-| `pnpm dev:server` | 服务端开发（tsx，4100） |
-| `pnpm build` | 全量构建（tsc + vite） |
-| `pnpm test` | 构建 + 跑测试 |
-| `pnpm start` | 以 Node 运行（非 exe） |
-| `pnpm package` | 打包（全量构建，Windows exe / Linux 自动识别） |
-| `pnpm package:linux` | 在 Linux 环境打包（强制 node24-linux-x64） |
+| `pnpm install --frozen-lockfile` | 按锁文件安装依赖 |
+| `pnpm run dev:web` | 启动 Vite 热更新和开发代理（默认 5173） |
+| `pnpm run dev:server` | 编译 protocol、core、server 并启动服务（默认 4100） |
+| `pnpm build` | 构建全部 5 个子包，生成各包的 `dist/` |
+| `pnpm test` | 全量构建并运行服务端测试 |
+| `pnpm run start` | 通过 shell 运行已构建的服务与网页，首次运行前先执行 `pnpm build` |
+| `pnpm run package` | 全量构建并按当前系统生成 Windows 或 Linux x64 产物 |
+| `pnpm run package:linux` | 从 Windows 或 Linux 构建 Linux x64 产物 |
 | `pnpm run set-version <x.y.z>` | 统一改版本号 |
 
 ### 测试
 
 ```bash
 pnpm test                                        # 构建 + 服务端测试
- # 下列浏览器测试依赖本地忽略的 packages/web/test/mobile.mjs
+# 下列浏览器测试依赖本地忽略的 packages/web/test/mobile.mjs
 pnpm --filter @filesyncex/web exec playwright install chromium
 pnpm --filter @filesyncex/web test:browser        # 构建后运行浏览器测试
 pnpm --filter @filesyncex/server test security   # 只跑文件名含 security 的用例
@@ -333,7 +345,7 @@ pnpm --filter @filesyncex/server test security   # 只跑文件名含 security �
 ### 改版本号
 
 ```bash
-pnpm run set-version 6.7.0
+pnpm run set-version 6.7.1     # 示例，请换成目标版本号
 pnpm test                      # 可选：版本号唯一来源用例会校验一致性
 ```
 
@@ -357,9 +369,21 @@ pnpm test                      # 可选：版本号唯一来源用例会校验�
 - Windows：`release/filesyncex-<版本>.exe`，双击即用
 - Linux：`release/filesyncex-<版本>-linux-x64`（ELF，无 `.exe` 后缀）
 
+首次打包某个平台时，pkg 会从 GitHub 下载对应的 Node 基础二进制，默认缓存在 `~/.pkg-cache/`。如果直连超时且 Windows 已配置单一 HTTP 代理，可以在当前 PowerShell 终端中读取系统代理后重试。
+
+```powershell
+$proxySettings = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+if ($proxySettings.ProxyEnable -and $proxySettings.ProxyServer -match '^[^=; ]+:\d+$') {
+    $env:HTTPS_PROXY = "http://$($proxySettings.ProxyServer)"
+    $env:NODE_USE_ENV_PROXY = '1'
+}
+pnpm run package:linux
+```
+
 ### Linux 打包说明
 
-- 在 Linux 机器 / 容器里执行 `pnpm package:linux`（或 `pnpm package`，脚本按 `process.platform` 自动选择 `node24-linux-x64`）。
+- Windows PowerShell 和 Linux 终端都可执行 `pnpm run package:linux`。Linux 上也可以直接运行 `pnpm run package`。
+- 将产物复制到 Linux x64 主机后，若缺少执行权限，先运行 `chmod +x release/filesyncex-*-linux-x64`。
 - Linux 产物为 ELF 二进制，跳过 Windows 图标修补。
 - 开机自启接口基于 Windows 注册表（`reg`），在 Linux 上返回「当前平台不支持」（501）；其余功能（上传 / 同步 / 导出 / 下载 / 关闭 / 重置）跨平台一致。
 
@@ -380,7 +404,7 @@ pnpm test                      # 可选：版本号唯一来源用例会校验�
 - **音频转码内存**：解码期间仍需容纳原文件及解码后的 PCM 采样数据。
 - **备份下载**：`NiarApp.exportData()` 支持查看进度和取消。支持文件选择器且有用户手势时直接写入磁盘，其他环境通过一次性凭据交给浏览器下载。
 - **思源宋体约 6 MB**：`SourceHanSerifCN-Medium.woff2` 是单个体积最大的资源（可子集化或换字体优化）。
-- **pkg 首次打包需联网**：需从 pkg-cache 下载 Node 基础二进制（约 40 MB），离线环境首次打包会失败。
+- **pkg 首次打包需联网**：离线打包需要事先缓存对应平台和版本的 Node 基础二进制。
 - **打包链路对 pkg 内部结构敏感**：`fix-icon.mjs` 依赖 pkg 的 payload 占位符布局，升级 `@yao-pkg/pkg` 后需回归验证；
   旧版打包基准见 [开发笔记](docs/NOTES.md)。
 - **压缩 payload 的启动开销**：Brotli 压缩换取体积，运行时首次解压使启动略慢（局域网场景可接受）。
