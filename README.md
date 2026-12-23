@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| 版本 | `6.7.0` |
+| 版本 | `6.7.1` |
 | 语言 / 运行环境 | TypeScript；**开发请用 Node 24**（见[开发环境要求](#开发环境要求重要)），支持 Windows x64 和 Linux x64 单文件打包 |
 | 包管理 | pnpm workspace（5 包 monorepo） |
 | 授权 | GPL-2.0-or-later |
