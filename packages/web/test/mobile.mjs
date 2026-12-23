@@ -202,16 +202,29 @@ try {
     const png = new Blob([new Uint8Array(bytes)], { type: "image/png" });
     await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
   }, [...pixel]);
-  await composer.press("Control+v");
-  await page.locator(".thumb img").nth(1).evaluate(img => img.decode());
+  async function pasteAndCheckImage(index) {
+    await composer.press("Control+v");
+    const image = page.locator(".card.img .thumb img").nth(index);
+    await image.waitFor({ state: "attached" });
+    // 移动页在后台时 Chromium 可能推迟懒加载，节点出现并不代表图片已加载。
+    await page.bringToFront();
+    await image.scrollIntoViewIfNeeded();
+    const handle = await image.elementHandle();
+    await page.waitForFunction(img => img.complete, handle);
+    const loaded = await handle.evaluate(img => ({ src: img.currentSrc || img.src, width: img.naturalWidth, height: img.naturalHeight }));
+    assert.deepEqual([loaded.width, loaded.height], [1, 1], "粘贴图片尺寸异常：" + loaded.src);
+    await handle.evaluate(img => img.decode());
+    await handle.dispose();
+    await desktop.bringToFront();
+  }
+  await pasteAndCheckImage(1);
   assert.equal(await composer.inputValue(), "draft");
   const images = (await engine.listMessages()).filter(m => m.kind === "image");
   assert.deepEqual(images.map(m => m.file.name), ["pixel.png", "IMG_COPY_20261703_080509.png"]);
   const download = await fetch(server.base + images[1].file.url);
   assert.ok(download.headers.get("content-disposition").includes(images[1].file.name));
   await download.arrayBuffer();
-  await composer.press("Control+v");
-  await page.locator(".thumb img").nth(2).evaluate(img => img.decode());
+  await pasteAndCheckImage(2);
   assert.equal((await engine.listMessages()).at(-1).file.name, "IMG_COPY_20261703_080509_2.png");
   await desktop.evaluate(() => navigator.clipboard.writeText("paste-text"));
   await composer.selectText();
