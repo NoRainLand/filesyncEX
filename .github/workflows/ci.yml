@@ -32,7 +32,6 @@ jobs:
         run: pnpm --filter @filesyncex/server test
 
       - name: 浏览器交互回归
-        if: hashFiles('packages/web/test/mobile.mjs') != ''
         run: |
           pnpm --filter @filesyncex/web exec playwright install --with-deps chromium
           pnpm --filter @filesyncex/web test:browser

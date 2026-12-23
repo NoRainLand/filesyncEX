@@ -45,7 +45,5 @@ _dev/
 .DS_Store
 Thumbs.db
 
-# 本地测试目录
-/packages/web/test/
-/packages/server/test/
+# 测试代码已纳入仓库，运行时临时输出统一放入 _dev/
 TestRes
