@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| 版本 | `6.7.3` |
+| 版本 | `6.7.4` |
 | 语言 / 运行环境 | TypeScript；**开发请用 Node 24**（见[开发环境要求](#开发环境要求重要)），支持 Windows x64 和 Linux x64 单文件打包 |
 | 包管理 | pnpm workspace（5 包 monorepo） |
 | 授权 | GPL-2.0-or-later |
@@ -324,6 +324,7 @@ release/       # 打包产物（gitignored）
 | `pnpm run package` | 全量构建并按当前系统生成 Windows 或 Linux x64 产物 |
 | `pnpm run package:linux` | 从 Windows 或 Linux 构建 Linux x64 产物 |
 | `pnpm run set-version <x.y.z>` | 统一改版本号 |
+| `pnpm run release` | 交互式更新版本、提交并推送分支和发布标签 |
 
 ### 测试
 
@@ -345,7 +346,7 @@ pnpm --filter @filesyncex/server test security   # 只跑文件名含 security �
 ### 改版本号
 
 ```bash
-pnpm run set-version 6.7.3     # 示例，请换成目标版本号
+pnpm run set-version 6.7.4     # 示例，请换成目标版本号
 pnpm test                      # 可选：版本号唯一来源用例会校验一致性
 ```
 
@@ -359,13 +360,9 @@ pnpm test                      # 可选：版本号唯一来源用例会校验�
 
 ### GitHub Actions 自动发布
 
-仓库已配置 `.github/workflows/release.yml`。普通推送只运行 CI，不会创建 Release。发布新版本时，先把版本号改好并提交，再创建并推送同名标签。
+在项目根目录运行 `pnpm run release`，按回车接受建议的补丁版本，或输入更高的三段版本号。核对当前分支、待推送提交和文件列表后输入 `y`。脚本会提交已跟踪的修改和已暂存的新文件，同时推送当前分支与版本标签到 `origin`。新文件请先用 `git add` 暂存。推送失败时按提示重试同一标签。
 
-1. 执行 `pnpm run set-version 6.7.2`
-2. 执行 `pnpm test`
-3. 提交版本修改
-4. 执行 `git tag v6.7.2`
-5. 执行 `git push origin main --follow-tags`
+推送 `main` 会运行 CI，推送版本标签会触发 `.github/workflows/release.yml`。可在 GitHub → Actions → Build and Release 查看进度。
 
 GitHub 收到 `v6.7.2` 标签后，会自动使用 Node 24 和 pnpm 10.15，运行测试，并行构建 Windows x64 与 Linux x64 产物，最后创建 `filesyncEX v6.7.2` Release 并上传两个文件。标签必须与根 `package.json` 的版本完全一致。
 

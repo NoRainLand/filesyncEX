@@ -1,6 +1,6 @@
 {
   "name": "filesyncex",
-  "version": "6.7.3",
+  "version": "6.7.4",
   "private": true,
   "license": "GPL-2.0-or-later",
   "type": "module",
@@ -17,6 +17,7 @@
     "package": "pnpm --filter @filesyncex/shell package",
     "package:linux": "pnpm --filter @filesyncex/shell run package --linux",
     "set-version": "node scripts/set-version.mjs",
+    "release": "node scripts/release-and-push.mjs",
     "check-release-version": "node scripts/check-release-version.mjs"
   }
 }
