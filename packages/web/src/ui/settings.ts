@@ -9,8 +9,8 @@ export function renderSettings(app: FilesyncApp) {
     <!-- 连接 -->
     <p class="st-sec">${app.t("st_conn")}</p>
     <div class="st-conn"><span class="dot ${app.connState}"></span><b style="color:var(${app.connState === "connected" ? "--primary" : app.connState === "connecting" ? "--warn" : "--danger"})">${app.connState === "connected" ? app.t("connected") : app.connState === "connecting" ? app.t("connecting") : app.t("disconnected")}</b><span class="muted">${app.t("lan")}</span></div>
-    <p class="muted">${app.t("http_label")}<code>${app.httpUrl}</code></p>
-    <p class="muted">${app.t("ws_label")}<code>${wsUrl}</code></p>
+    <p class="muted address"><span>${app.t("http_label")}</span><code>${app.httpUrl}</code></p>
+    <p class="muted address"><span>${app.t("ws_label")}</span><code>${wsUrl}</code></p>
     <hr />
     <!-- 昵称 -->
     <p class="st-sec">${app.t("st_nick")}</p>
