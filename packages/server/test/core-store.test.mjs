@@ -137,6 +137,19 @@ describe("SyncEngine 消息与附件引用", () => {
 });
 
 describe("共享文件与历史记录", () => {
+  it("SQLite 缩减历史上限时保留同毫秒内较晚插入的消息，按原顺序通知删除", async () => {
+    const store = new SqliteStore(openRawDb(":memory:"));
+    try {
+      for (const [id, ts] of [["a", 2], ["b", 1], ["c", 2], ["d", 2]]) {
+        store.commitMessage({ ...msg(id, "shared"), ts }, 5);
+      }
+      expect(store.commitMessage({ ...msg("e", "shared"), ts: 3 }, 2)).toEqual(["c", "a", "b"]);
+      expect((await store.listMessages()).map(item => item.id)).toEqual(["d", "e"]);
+      expect(store.commitMessage({ ...msg("late", "shared"), ts: 1 }, 2)).toEqual(["late"]);
+      expect(store.isReferenced("shared")).toBe(true);
+    } finally { await store.close(); }
+  });
+
   for (const backend of ["sqlite", "memory"]) {
     it(backend + " 重复删除只释放一次，按时间取最新消息", async () => {
       const store = backend === "sqlite" ? new SqliteStore(openRawDb(":memory:")) : new MemoryStore();
@@ -152,6 +165,8 @@ describe("共享文件与历史记录", () => {
           await store.addFileRef("shared", id);
           await store.addFileRef("shared_cover.jpg", id);
         }
+        const first = await engine.getMessage("first");
+        await engine.updateMessage("first", { ...first, file: { ...first.file, name: "updated.png" } });
         expect((await engine.listMessages(1))[0].id).toBe("second");
         await Promise.all([engine.removeMessage("second"), engine.removeMessage("second")]);
         expect(await store.getFile("shared")).toBeTruthy();

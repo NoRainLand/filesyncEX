@@ -44,17 +44,26 @@ const fmtSize = (n: number): string => {
 };
 /** 文件名省略总长：移动端 24（前 10 字符，效果经用户确认），桌面端 36（前面保留更多，屏幕宽） */
 const fileNameMax = () => (window.innerWidth <= 640 ? 24 : 36);
-/** 文件名中间省略：超长时保留开头 + 结尾（含扩展名），如「这是一个很长…文档.pdf」；返回即最终显示（CSS 尾部省略仅作小屏宽度兑底） */
+/** 将省略号留在可压缩的前段，窄屏再次截断时仍只显示一个省略号。 */
+function fileNameParts(name: string, max: number): [string, string] {
+  const chars = Array.from(name);
+  const dot = chars.lastIndexOf(".");
+  const stemEnd = dot > 0 && chars.length - dot <= 12 ? dot : chars.length;
+  if (chars.length <= max) return [chars.slice(0, stemEnd).join(""), chars.slice(stemEnd).join("")];
+  const head = Math.max(6, Math.floor(max * 0.45));
+  const extLength = chars.length - stemEnd;
+  const tail = Math.min(4, Math.max(0, max - head - 1 - extLength));
+  return [chars.slice(0, head).join("") + "…", chars.slice(stemEnd - tail).join("")];
+}
+
 function ellipsizeFileName(name: string, max = fileNameMax()): string {
-  if (name.length <= max) return name;
-  const dot = name.lastIndexOf(".");
-  const ext = dot > 0 ? name.slice(dot) : "";        // ".pdf" 或 ""
-  const body = dot > 0 ? name.slice(0, dot) : name;   // 主文件名（无点则整体）
-  const head = Math.min(Math.max(6, Math.floor(max * 0.45)), body.length); // 头部保留：至少 6、留足尾巴
-  const tailMax = Math.max(0, max - head - 1 - ext.length);
-  const tailBody = Math.min(4, tailMax, body.length); // 尾部主体保留：最多 4 字符
-  const keepBody = tailBody > 0 ? body.slice(body.length - tailBody) : "";
-  return body.slice(0, head) + "…" + keepBody + ext;
+  return fileNameParts(name, max).join("");
+}
+
+export function fileLabel(name: string | undefined, fallback = "") {
+  if (!name) return html`<span class="name">${fallback}</span>`;
+  const [stem, suffix] = fileNameParts(name, fileNameMax());
+  return html`<span class="name" title=${name}><span class="stem">${stem}</span>${suffix}</span>`;
 }
 /* fmtType 已迁移到 i18n.ts */
 /** 文件类型 → 消息 kind（与服务器 kindOf 一致）：用于上传占位卡匹配真实消息尺寸 */

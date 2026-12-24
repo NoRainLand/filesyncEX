@@ -7,7 +7,7 @@ import type { MsgDataT } from "@filesyncex/protocol";
 import type { Lang } from "../i18n.js";
 import { dayLabel, fmtType } from "../i18n.js";
 import { type UploadLimitsT } from "../api.js";
-import { fmtTime, fmtSize, fmtDur, ellipsizeFileName, fileKind, waveBars } from "./helpers.js";
+import { fmtTime, fmtSize, fmtDur, fileLabel, waveBars } from "./helpers.js";
 import { renderCode } from "./highlight.js";
 import { I_FILE, I_IMG, I_COPY, I_DOWN, I_PLAY, I_PAUSE, I_TRASH } from "./icons.js";
 import { LANG_LIST, langLabel } from "./lang.js";
@@ -129,16 +129,21 @@ export function renderMessages(app: AppCtx): unknown {
     const more = recent.length < app.msgs.length
       ? html`<button class="older" @click=${() => app.loadOlder()}>${app.t("older")}</button>` : nothing;
     const range = app.timeline.range(ordered);
+    const uploads = new Map<string, UploadRec>();
+    for (const rec of app.uploads) uploads.set(rec.key, rec);
     const rows = repeat(ordered.slice(range.start, range.end), m => m.id, (m, i) => {
       const day = dayLabel(app.lang, m.ts, mobile);
       const prev = ordered[range.start + i - 1];
       const separator = !prev || day !== dayLabel(app.lang, prev.ts, mobile);
       const cover = m.file?.cover ?? app.videoCovers.get(m.id);
-      const dependencies = [m, mobile, app.lang, app.self?.deviceId, app.delBubble?.id === m.id,
+      const task = m.id.startsWith("upload-") ? uploads.get(m.id) : undefined;
+      const dependencies: unknown[] = [m, mobile, app.lang, app.self?.deviceId, app.delBubble?.id === m.id,
         app.playingId === m.id, app.delivery.get(m.id), app.expanded.has(m.id), cover,
-        app.readyThumbs.has(cover ?? m.file?.url ?? ""), m.id.startsWith("upload-") ? app.uploads : null];
+        app.readyThumbs.has(cover ?? m.file?.url ?? "")];
+      // 上传记录原地更新，只重绘自身状态或可见进度发生变化的任务。
+      if (task) dependencies.push(task, task.phase, task.pct, task.verifyPct, task.paused, task.fail, !!task.file, task.settling);
       return html`<div class="timeline-row" data-row=${m.id}>${separator ? html`<div class="day">${day}</div>` : nothing}
-        ${guard(dependencies, () => renderMsg(app, m))}</div>`;
+        ${guard(dependencies, () => renderMsg(app, m, task))}</div>`;
     });
     return html`${mobile ? more : nothing}
       <div style="height:${range.before}px"></div>${rows}<div style="height:${range.after}px"></div>
@@ -171,12 +176,11 @@ export function openTextLink(app: AppCtx, e: MouseEvent, url: string): void {
     window.open(url, "_blank", "noopener");
   }
 
-export function renderMsg(app: AppCtx, m: MsgDataT): unknown {
+function renderMsg(app: AppCtx, m: MsgDataT, rec?: UploadRec): unknown {
     const f = m.file;
     const mobile = window.innerWidth <= 640;
     // 上传占位卡：结构与真实消息完全一致（对应类型主体 + mm 信息行 + ops 操作行），主体叠磨砂层 + 中心圆形进度环
     if (m.id.startsWith("upload-")) {
-      const rec = app.uploads.find((u) => u.key === m.id);
       // 真实消息已到、但缩略图还没解码出来（settling）→ 继续走占位卡外观，盖住那一帧空白
       const settling = !!rec?.settling;
       const progress = rec?.phase === "preparing" ? rec.verifyPct : rec?.pct;
@@ -237,7 +241,11 @@ export function renderMsg(app: AppCtx, m: MsgDataT): unknown {
         phBody = html`<div class="ph-body ${uk}">${blur}${uk === "audio" ? html`<div class="ph-ap"><span class="ph-play">${I_PLAY}</span><div class="ph-wave">${waveBars()}<i class="fill"></i><i class="ind"></i></div></div>` : html`<span class="ph-ic">${I_FILE}</span>`}${ring}<span class="ph-fail">${retryable ? app.t("resume_click") : app.t("upload_failed_ph")}</span></div>`;
       }
       // 信息行（同真实消息 .mm：文件名 + 大小；失败的大文件提示可点击续传）
-      const mm = html`<div class="ph-mm"><span class="name ${retryable ? "retry" : ""}">${failed ? (retryable ? app.t("resume_click") : app.t("upload_failed_ph")) : f?.name ? ellipsizeFileName(f.name) : app.t("upload_ph")}</span><span class="size">${f ? fmtSize(f.size) : ""}</span></div>`;
+      const mm = html`<div class="ph-mm">
+        ${failed ? html`<span class="name ${retryable ? "retry" : ""}">${app.t(retryable ? "resume_click" : "upload_failed_ph")}</span>`
+          : fileLabel(f?.name, app.t("upload_ph"))}
+        <span class="size">${f ? fmtSize(f.size) : ""}</span>
+      </div>`;
       // 操作行（同真实消息 .ops：下载占位按钮）。必须用**与真实卡完全相同**的按钮样式
       // （真实卡是 .btn，没有 .secondary 的 1px 边框）—— 差 2px 就会让占位卡比真实卡矮/高一截。
       const ops = html`<div class="ph-ops"><span class="btn ph-down">${I_DOWN}${app.t("download")}</span></div>`;
@@ -286,15 +294,28 @@ export function renderMsg(app: AppCtx, m: MsgDataT): unknown {
         </div>`;
         break;
       case "code":
-        content = html`<div class="card code"><div class="code-head"><span class="lang">${m.code?.lang ?? "code"}</span></div><pre @click=${() => { if (app.debounceKey("pv-" + m.id, 400)) app.openPreview("code", m); }}>${renderCode(m.code?.content ?? "", m.code?.lang ?? "ts")}</pre><div class="ops">${copyCodeBtn}</div>${delBtn}</div>`;
+        content = html`<div class="card code">
+          <div class="code-head"><span class="lang">${m.code?.lang ?? "code"}</span></div>
+          <pre role="button" tabindex="0" aria-label=${app.t("pv_code")}
+            @keydown=${(e: KeyboardEvent) => {
+              if (e.key !== "Enter" && e.key !== " ") return;
+              e.preventDefault();
+              if (!e.repeat) (e.currentTarget as HTMLElement).click();
+            }}
+            @click=${() => { if (app.debounceKey("pv-" + m.id, 400)) app.openPreview("code", m); }}>${renderCode(m.code?.content ?? "", m.code?.lang ?? "ts")}</pre>
+          <div class="ops">${copyCodeBtn}</div>${delBtn}
+        </div>`;
         break;
       case "image": {
         // 缩略图解码完成前保持占位外观（settling），完成后登记 readyThumbs 并淡入 —— 消除「占位→真实」闪白
         const url = f?.url ?? "";
         const settle = !app.readyThumbs.has(url);
         content = html`<div class="card img ${settle ? "settling" : ""}">
-            <div class="thumb" @click=${() => { if (app.debounceKey("pv-" + m.id, 400)) app.openPreview("image", m); }}><img loading="lazy" decoding="async" src="${url}" alt="" @load=${() => app.markThumbReady(url)} @error=${() => app.markThumbReady(url)} /></div>
-            <div class="ovl" @click=${(e: Event) => e.stopPropagation()}><span class="mm"><span class="name">${f?.name ? ellipsizeFileName(f.name) : ""}</span><span class="size">${f ? fmtSize(f.size) : ""}</span></span><span class="ops">${downBtn}</span></div>${delBtn}
+            <button type="button" class="thumb" aria-label=${app.t("pv_image") + " " + (f?.name ?? "")}
+              @click=${() => { if (app.debounceKey("pv-" + m.id, 400)) app.openPreview("image", m); }}>
+              <img loading="lazy" decoding="async" src="${url}" alt="" @load=${() => app.markThumbReady(url)} @error=${() => app.markThumbReady(url)} />
+            </button>
+            <div class="ovl"><span class="mm">${fileLabel(f?.name)}<span class="size">${f ? fmtSize(f.size) : ""}</span></span><span class="ops">${downBtn}</span></div>${delBtn}
           </div>`;
         break;
       }
@@ -304,22 +325,23 @@ export function renderMsg(app: AppCtx, m: MsgDataT): unknown {
         const coverUrl = cover ?? "";
         const settle = !!coverUrl && !app.readyThumbs.has(coverUrl);
         content = html`<div class="card video ${settle ? "settling" : ""}">
-            <div class="vthumb" @click=${() => { if (app.debounceKey("pv-" + m.id, 400)) app.openPreview("video", m); }}>
+            <button type="button" class="vthumb" aria-label=${app.t("pv_video") + " " + (f?.name ?? "")}
+              @click=${() => { if (app.debounceKey("pv-" + m.id, 400)) app.openPreview("video", m); }}>
               ${cover
                 ? html`<img loading="lazy" decoding="async" class="vcover" src="${coverUrl}" alt="" @load=${() => app.markThumbReady(coverUrl)} @error=${() => app.markThumbReady(coverUrl)} />`
                 : html`<video src="${f?.url ?? ""}" muted playsinline webkit-playsinline preload="metadata" @loadeddata=${() => app.captureVideoCover(m)}></video>`}
-            </div>
-            <div class="ovl" @click=${(e: Event) => e.stopPropagation()}><span class="mm"><span class="name">${f?.name ? ellipsizeFileName(f.name) : ""}</span><span class="size">${f ? fmtSize(f.size) : ""}</span></span><span class="ops">${downBtn}</span></div>${delBtn}
+            </button>
+            <div class="ovl"><span class="mm">${fileLabel(f?.name)}<span class="size">${f ? fmtSize(f.size) : ""}</span></span><span class="ops">${downBtn}</span></div>${delBtn}
           </div>`;
         break;
       }
       case "audio":
         content = html`<div class="card audio ${app.playingId === m.id ? "playing" : ""}" data-id="${m.id}">
             <div class="ap">
-              <button class="play" @click=${() => { if (app.debounceKey("play-" + m.id, 400)) app.toggleAudio(m); }}>${app.playingId === m.id ? I_PAUSE : I_PLAY}</button>
+              <button class="play" aria-label=${app.t(app.playingId === m.id ? "stop_audio" : "play")} @click=${() => { if (app.debounceKey("play-" + m.id, 400)) app.toggleAudio(m); }}>${app.playingId === m.id ? I_PAUSE : I_PLAY}</button>
               <div class="wave" @click=${(e: MouseEvent) => app.seekAudio(m, e)}>${waveBars(f?.peaks)}<i class="fill"></i><i class="ind"></i></div>
             </div>
-            <div class="mm"><span class="name">${f?.name ? ellipsizeFileName(f.name) : app.t("audio_name")}</span><span class="size">${f ? fmtSize(f.size) : ""}${f?.dur ? html` · ${fmtDur(f.dur)}` : ""}</span></div>
+            <div class="mm">${fileLabel(f?.name, app.t("audio_name"))}<span class="size">${f ? fmtSize(f.size) : ""}${f?.dur ? html` · ${fmtDur(f.dur)}` : ""}</span></div>
             <div class="ops">${downBtn}</div>${delBtn}
           </div>`;
         break;
@@ -328,7 +350,7 @@ export function renderMsg(app: AppCtx, m: MsgDataT): unknown {
         content = html`<div class="card file">
             <div class="file">
               <span class="ic">${I_FILE}</span>
-              <div class="meta"><span class="name">${f?.name ? ellipsizeFileName(f.name) : app.t("file_name")}</span><span class="sub">${f ? `${fmtSize(f.size)} · ${fmtType(app.lang, f.name, f.mime)}` : ""}</span></div>
+              <div class="meta">${fileLabel(f?.name, app.t("file_name"))}<span class="sub">${f ? `${fmtSize(f.size)} · ${fmtType(app.lang, f.name, f.mime)}` : ""}</span></div>
             </div>
             <div class="ops">${downBtn}</div>${delBtn}
           </div>`;
@@ -347,14 +369,36 @@ export function renderMsg(app: AppCtx, m: MsgDataT): unknown {
     </div>`;
   }
 
-  /** 自定义语言下拉栏：upward=true 列表向上弹出（移动端输入条），否则向下（桌面端代码框顶） */
+/** 自定义语言下拉栏：移动端向上弹出，桌面端向下弹出。 */
 export function renderLangBar(app: AppCtx, upward: boolean): unknown {
-    return html`<div class="lang-bar ${upward ? "up" : ""}">
-      <label>${app.t("lang")}</label>
-      <div class="lang-pick" @click=${(e: Event) => { e.stopPropagation(); if (app.debounceKey("lang-toggle", 250)) app.langOpen = !app.langOpen; }}>
+  const close = (e: Event) => {
+    app.langOpen = false;
+    const bar = (e.currentTarget as Element).closest(".lang-bar");
+    bar?.querySelector<HTMLButtonElement>(".lang-pick")?.focus({ preventScroll: true });
+  };
+  return html`<div class="lang-bar ${upward ? "up" : ""}" @keydown=${(e: KeyboardEvent) => {
+    if (e.key !== "Escape" || !app.langOpen) return;
+    e.stopPropagation();
+    close(e);
+  }}>
+    <label>${app.t("lang")}</label>
+    <div class="lang-picker">
+      <button type="button" class="lang-pick" aria-expanded=${app.langOpen}
+        aria-label=${app.t("lang") + " " + langLabel(app.codeLang)} @click=${(e: Event) => {
+          e.stopPropagation();
+          if (app.debounceKey("lang-toggle", 250)) app.langOpen = !app.langOpen;
+        }}>
         <span class="lang-cur">${langLabel(app.codeLang)}</span><span class="lang-arr">${upward ? "▴" : "▾"}</span>
-        ${app.langOpen ? html`<div class="lang-list">${LANG_LIST.map((l) => html`<div class="lang-opt ${l === app.codeLang ? "on" : ""}" @click=${(e: Event) => { e.stopPropagation(); if (app.debounceKey("lang-" + l, 300)) { app.codeLang = l; app.langOpen = false; } }}>${langLabel(l)}</div>`)}</div>` : nothing}
-      </div>
-    </div>`;
+      </button>
+      ${app.langOpen ? html`<div class="lang-list">${LANG_LIST.map(lang => html`
+        <button type="button" class="lang-opt ${lang === app.codeLang ? "on" : ""}" aria-pressed=${lang === app.codeLang}
+          @click=${(e: Event) => {
+            e.stopPropagation();
+            if (!app.debounceKey("lang-" + lang, 300)) return;
+            app.codeLang = lang;
+            close(e);
+          }}>${langLabel(lang)}</button>`)}</div>` : nothing}
+    </div>
+  </div>`;
 }
 

@@ -3,12 +3,14 @@ import type { ClientFrameT, ServerFrameT, DeviceInfoT, MsgDataT } from "@filesyn
 
 interface WsHandlers {
   onConnecting?: () => void;
-  onOpen?: (reconnected: boolean) => void;
+  onOpen?: () => void;
+  onReady?: (reconnected: boolean) => void;
+  onExpired?: (count: number) => void;
   onRetry?: (remaining: number) => void;
   onExhausted?: () => void;
   onClose?: () => void;
   onWelcome?: (self: DeviceInfoT, msgs: MsgDataT[], peers: DeviceInfoT[], reset: boolean, generation: string) => void;
-  onDelivery?: (id: string, state: "sending" | "failed" | "sent") => void;
+  onDelivery?: (id: string, state: "sending" | "failed" | "sent" | "expired") => void;
   onAdd?: (msg: MsgDataT) => void;
   /** 消息更新（如补充视频封面） */
   onUpdate?: (msg: MsgDataT) => void;
@@ -60,13 +62,10 @@ export class WsClient {
     this.ws = socket;
     socket.onopen = () => {
       if (this.ws !== socket) return;
-      const reconnected = this.retry > 0;
       this.connected = true;
-      this.retry = 0;
       this.lastPong = Date.now();
       this.startHeartbeat();
-      this.handlers.onOpen?.(reconnected);
-
+      this.handlers.onOpen?.();
     };
     // 欢迎帧恢复期间按序处理后续广播，避免旧快照覆盖刚到的消息。
     let received = Promise.resolve();
@@ -87,7 +86,12 @@ export class WsClient {
           const reset = !!frame.reset || (!!this.generation && this.generation !== generation);
           const saved = await restoreDrafts();
           if (this.ws !== socket) return;
-          this.ready = true;
+          // 连接建立后仍可能在握手阶段断开，收到欢迎帧再重置重试次数。
+          if (!this.ready) {
+            this.ready = true;
+            this.handlers.onReady?.(this.retry > 0);
+            this.retry = 0;
+          }
           this.acknowledges = !!frame.ack;
           this.device = frame.self.deviceId;
           this.generation = generation;
@@ -99,20 +103,24 @@ export class WsClient {
           for (const item of saved) {
             const id = item.frame.id;
             if (!id || item.device !== this.device) continue;
-            if (item.generation !== generation || Date.now() - item.created >= lifetime) {
+            if (item.generation !== generation) {
               void forgetDraft(id);
             } else if (!this.pending.has(id)) this.pending.set(id, item);
           }
           for (const msg of frame.msgs) this.confirm(msg.id);
+          let expired = 0;
           for (const [id, item] of this.pending) {
-            if (Date.now() - item.created >= lifetime) this.confirm(id);
-            else if (!item.generation) {
+            if (Date.now() - item.created >= lifetime) {
+              this.discard(id);
+              expired++;
+            } else if (!item.generation) {
               item.generation = generation;
               item.device = this.device;
               void saveDraft(item);
             }
           }
           this.handlers.onWelcome?.(frame.self, frame.msgs, frame.peers, reset, generation);
+          if (expired) this.handlers.onExpired?.(expired);
           for (const queued of this.queue.splice(0)) this.send(queued);
           for (const id of this.pending.keys()) this.retryMessage(id);
           break;
@@ -206,18 +214,28 @@ export class WsClient {
   }
 
   private confirm(id: string): void {
+    if (!this.pending.has(id)) return;
+    this.discard(id);
+    this.handlers.onDelivery?.(id, "sent");
+  }
+
+  private discard(id: string): void {
     const item = this.pending.get(id);
     if (!item) return;
     clearTimeout(item.timer);
     this.pending.delete(id);
     void forgetDraft(id);
-    this.handlers.onDelivery?.(id, "sent");
   }
 
   retryMessage(id: string): void {
     const item = this.pending.get(id);
     if (!item) return;
-    if (Date.now() - item.created >= lifetime) return this.confirm(id);
+    if (Date.now() - item.created >= lifetime) {
+      this.discard(id);
+      this.handlers.onDelivery?.(id, "expired");
+      this.handlers.onExpired?.(1);
+      return;
+    }
     clearTimeout(item.timer);
     this.handlers.onDelivery?.(id, "sending");
     item.timer = window.setTimeout(() => this.handlers.onDelivery?.(id, "failed"), 10000);

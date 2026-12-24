@@ -1,9 +1,15 @@
 @media (min-width: 641px) {
+  .card.text .bubble, .card.file > .file { padding-right: 44px; }
+  .upload .code-editor textarea { overscroll-behavior: contain; }
   footer.composer { display: none; }
   .mask { align-items: center; }
   .panel-shell { border-radius: 14px; width: min(92vw, 380px); }
   .panel-shell.settings-panel { width: min(92vw, 640px); max-width: min(92vw, 640px); } /* 对齐原型 dlgSettings 640px */
   .panel .handle { display: none; }
+}
+/* 保留桌面页面的最小尺寸，让首屏的发送、二维码和主题操作适配实际窗口。 */
+@media (min-width: 641px) and (max-width: 959px) and (pointer: fine) {
+  header.app, .upload, .list { box-sizing: border-box; width: calc(100vw - 24px); margin-inline: 8px; }
 }
 @media (max-width: 640px) {
   .container { padding: 0; overflow: hidden; }
@@ -16,21 +22,20 @@
   /* 移动端：屏蔽原生长按（文字选取 / 图片长按菜单 / 系统 contextmenu） */
   .msg, .msg * { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   .card.text .bubble { padding: 14px; }
-  .card.audio .wave i.bar { flex: 1 1 0; min-width: 3px; border-radius: 2px; }
-  .card.upload-ph.audio .ph-wave i.bar { flex: 1 1 0; min-width: 3px; border-radius: 2px; }
+  .card.audio .ap, .card.upload-ph.audio .ph-body { padding-right: 14px; }
+  .card.audio .wave, .card.upload-ph.audio .ph-wave { min-width: 0; }
+  .card.audio .wave i.bar, .card.upload-ph.audio .ph-wave i.bar { flex: 1 1 0; min-width: 0; }
   /* 移动端：图片卡片 4:3 缩略图（上传占位卡同步） */
   .card.img .thumb { aspect-ratio: 4 / 3; }
   /* 触摸命中缩略图容器，避免浏览器接管图片长按。底部操作栏在覆盖层之上。 */
-  .card.img .thumb img { pointer-events: none; -webkit-user-drag: none; }
+  .card.img .thumb img, .card.video .vthumb :is(img, video) { pointer-events: none; -webkit-user-drag: none; }
   .card.img .thumb::before { content: ""; position: absolute; inset: 0; z-index: 1; }
-  /* 视频信息层会覆盖中央播放图标，只让实际操作按钮接收点击。 */
-  .card.video .ovl { pointer-events: none; }
-  .card.video .ovl .btn { pointer-events: auto; }
   .card.upload-ph.image .ph-body { aspect-ratio: 4 / 3; }
   /* 移动端底部输入条：{} 压输入框右上角，输入框让位 */
   .composer-inner { position: relative; }
   .composer-inner .bracebtn { position: absolute; top: 0; right: 48px; z-index: 5; width: 40px; height: 40px; }
-  .composer input { padding-right: 56px; }
+  .composer input { padding: 9px 48px 9px 14px; }
+  .composer input, .panel .field, .composer .code-editor textarea { font-size: 16px; }
   /* 代码模式：隐藏附件+文本输入，发送按钮压输入行右上角；代码编辑器在输入条上方悬浮 */
   footer.composer.code-mode .addbtn,
   footer.composer.code-mode .composer-inner > .input { display: none; }
@@ -42,10 +47,9 @@
     border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 -6px 24px rgba(0,0,0,.18);
     transition: none;
   }
-  footer.composer .code-editor textarea { min-height: 150px; max-height: none; margin-top: 0; border-radius: 12px; }
+  footer.composer .code-editor textarea { min-height: 0; max-height: none; margin-top: 0; border-radius: 12px; }
   /* 移动端代码模式：语言栏占据原本输入框位置（不拉伸，与桌面端一致保持默认长度） */
-  .composer-inner .lang-bar { flex: none; min-width: 0; padding-right: 48px; }
-  .composer-inner .lang-pick { flex: none; }
+  .composer-inner .lang-bar { flex: 1; min-width: 0; padding-right: 96px; }
   /* 移动端设置界面：隐藏「下载工具」栏 */
   .settings .tool-sec { display: none; }
   /* 刘海屏安全区 */

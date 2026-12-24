@@ -1,3 +1,27 @@
+/** 浏览器可能只在 items 中提供截图，需要在粘贴事件结束前取出。 */
+export function pastedFiles(data: DataTransfer): File[] {
+  const files = Array.from(data.files);
+  if (files.length) return files;
+  for (const item of Array.from(data.items)) {
+    const file = item.kind === "file" && item.getAsFile();
+    if (file) files.push(file);
+  }
+  return files;
+}
+
+export async function droppedImage(data: DataTransfer): Promise<File | undefined> {
+  const fragment = document.createElement("template");
+  fragment.innerHTML = data.getData("text/html");
+  const source = fragment.content.querySelector("img")?.getAttribute("src")
+    ?? data.getData("text/uri-list").split(/\r?\n/).find(line => !line.startsWith("#"));
+  if (!source || !/^(https?:|data:image\/|blob:)/i.test(source)) return;
+  const response = await fetch(source, { credentials: "omit", referrerPolicy: "no-referrer" });
+  if (!response.ok || !response.headers.get("content-type")?.startsWith("image/")) throw Error();
+  const blob = await response.blob();
+  const ext = blob.type.split("/")[1]?.split("+")[0] ?? "png";
+  return new File([blob], "image." + ext, { type: blob.type });
+}
+
 /** 局域网 HTTP 常无异步剪贴板，旧接口必须检查命令返回值。 */
 export async function copyToClipboard(text: string, instruction: string, closeLabel: string): Promise<boolean> {
   if (window.isSecureContext && navigator.clipboard?.writeText) {

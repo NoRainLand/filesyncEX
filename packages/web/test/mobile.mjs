@@ -104,10 +104,39 @@ try {
   await page.locator("[data-id=long] .expand").tap();
   await page.locator(".bubble.expanded").waitFor();
   const desktop = await browser.newPage();
+  // 先打开二维码，模拟局域网地址晚于二维码返回。
+  let releaseHealth;
+  const pendingHealth = new Promise(resolve => { releaseHealth = resolve; });
+  await desktop.route("**/api/health", async route => {
+    await pendingHealth;
+    await route.fulfill({ json: { lanIp: "192.0.2.10", port: 8080 } });
+  });
   await desktop.goto(server.base);
   await desktop.locator(".logo.connected").waitFor();
+  await desktop.locator("header .iconbtn").first().click();
+  const qr = desktop.locator(".qrbox img");
+  const initialQr = await qr.getAttribute("src");
+  releaseHealth();
+  await desktop.getByText("192.0.2.10:8080", { exact: false }).waitFor();
+  await desktop.waitForFunction(src => {
+    const image = document.querySelector("filesync-app").shadowRoot.querySelector(".qrbox img");
+    return image && image.src !== src;
+  }, initialQr);
+  await desktop.unroute("**/api/health");
+  await desktop.keyboard.press("Escape");
+  const hasFocus = locator => locator.evaluate(el => el.getRootNode().activeElement === el);
+  const settings = desktop.locator(".logo");
+  await settings.press("Enter");
+  assert.ok(await hasFocus(desktop.locator(".panel .ptitle")));
+  await desktop.keyboard.press("Tab");
+  assert.ok(await hasFocus(desktop.locator(".settings .field")));
+  await desktop.keyboard.press("Escape");
+  assert.ok(await hasFocus(settings));
   const input = page.locator("footer input.input");
   await input.fill("sync-check");
+  await input.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  await input.dispatchEvent("keydown", { key: "Enter", keyCode: 229 });
+  assert.equal(await input.inputValue(), "sync-check");
   await page.locator("footer .sendbtn").tap();
   await desktop.getByText("sync-check", { exact: true }).waitFor();
   // 在发送的瞬间模拟链路断开，重连后仅补发一次。
@@ -151,15 +180,23 @@ try {
   await desktop.locator(".thumb img").click();
   const preview = desktop.locator(".viewer img.ph");
   await preview.evaluate(img => img.decode());
+  assert.ok(await hasFocus(desktop.locator(".viewer .close")));
   await desktop.locator(".viewer .close").click();
   await preview.waitFor({ state: "detached" });
+  assert.ok(await hasFocus(desktop.locator(".thumb")));
   const thumb = page.locator(".card.img .thumb");
   await thumb.scrollIntoViewIfNeeded();
   const hit = await thumb.evaluate(el => {
     const rect = el.getBoundingClientRect();
-    return el.getRootNode().elementFromPoint(rect.left + rect.width / 2, rect.top + 10) === el;
+    const root = el.getRootNode();
+    return root.elementFromPoint(rect.left + rect.width / 2, rect.top + 10) === el &&
+      root.elementFromPoint(rect.right - 20, rect.bottom - 20) === el;
   });
   assert.equal(hit, true);
+  const downloadButton = page.locator(".card.img .ovl a");
+  const [imageDownload] = await Promise.all([page.waitForEvent("download"), downloadButton.tap()]);
+  assert.equal(imageDownload.suggestedFilename(), "pixel.png");
+  assert.equal(await page.locator(".viewer").count(), 0);
   for (const fraction of [0.1, 0.5, 0.9]) {
     await hold(".card.img .thumb", fraction);
     await page.locator(".text-actions .remove").tap();
@@ -196,8 +233,28 @@ try {
   await desktop.context().grantPermissions(["clipboard-read", "clipboard-write"]);
   await desktop.bringToFront();
   const composer = desktop.locator(".upload input.input");
-  await desktop.clock.setFixedTime(await desktop.evaluate(() => new Date(2026, 2, 17, 8, 5, 9).getTime()));
   await composer.fill("draft");
+  await desktop.locator(".upload .bracebtn").click();
+  const codeEditor = desktop.locator(".upload textarea");
+  await codeEditor.fill("const answer = 42;");
+  await codeEditor.press("Shift+Tab");
+  const language = desktop.locator(".upload .lang-pick");
+  assert.ok(await hasFocus(language));
+  await desktop.keyboard.press("Enter");
+  await desktop.keyboard.press("Tab");
+  assert.ok(await hasFocus(desktop.locator(".upload .lang-list .lang-opt").first()));
+  await desktop.keyboard.press("Escape");
+  assert.ok(await hasFocus(language));
+  assert.equal(await desktop.locator(".upload .lang-list").count(), 0);
+  await desktop.keyboard.press("Tab");
+  assert.ok(await hasFocus(codeEditor));
+  await desktop.keyboard.press("Control+Enter");
+  await composer.waitFor();
+  assert.equal(await composer.inputValue(), "draft");
+  assert.equal(await codeEditor.inputValue(), "");
+  await desktop.clock.setFixedTime(await desktop.evaluate(() => new Date(2026, 2, 17, 8, 5, 9).getTime()));
+  await composer.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  assert.equal(await composer.inputValue(), "draft");
   await desktop.evaluate(async bytes => {
     const png = new Blob([new Uint8Array(bytes)], { type: "image/png" });
     await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);

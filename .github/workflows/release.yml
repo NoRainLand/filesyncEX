@@ -15,21 +15,9 @@ env:
   NODE_VERSION: 24
 jobs:
   test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.release_tag || github.ref }}
-      - uses: pnpm/action-setup@v4
-        with:
-          version: ${{ env.PNPM_VERSION }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: node scripts/check-release-version.mjs "${{ inputs.release_tag || github.ref_name }}"
-      - run: pnpm test
+    uses: ./.github/workflows/ci.yml
+    with:
+      release_tag: ${{ inputs.release_tag || github.ref_name }}
   package:
     needs: test
     strategy:
@@ -48,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.release_tag || github.ref }}
+          ref: ${{ needs.test.outputs.commit }}
       - uses: pnpm/action-setup@v4
         with:
           version: ${{ env.PNPM_VERSION }}
@@ -57,7 +45,6 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: node scripts/check-release-version.mjs "${{ inputs.release_tag || github.ref_name }}"
       - run: ${{ matrix.command }}
       - uses: actions/upload-artifact@v4
         with:
@@ -77,7 +64,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
-          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
             gh release create "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --title "filesyncEX $RELEASE_TAG" --generate-notes
           fi
-          gh release upload "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber

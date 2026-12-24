@@ -196,7 +196,13 @@ export class SqliteStore implements Store {
         this.db.prepare("INSERT INTO completed_uploads VALUES (?, ?, ?)").run(uploadId, data, Date.now());
         this.clearSession(uploadId);
       }
-      const excess = this.db.prepare("SELECT id FROM messages ORDER BY ts DESC, rowid DESC LIMIT -1 OFFSET ?").all(Math.max(0, limit)) as {id: string}[];
+      // 按超限条数取最旧记录，避免每次插入都用 OFFSET 遍历保留的历史。
+      const { total } = this.db.prepare("SELECT COUNT(*) AS total FROM messages").get() as { total: number };
+      const overflow = total - Math.max(0, limit);
+      if (overflow <= 0) return [];
+      const excess = this.db.prepare("SELECT id FROM messages ORDER BY ts, rowid LIMIT ?").all(overflow) as { id: string }[];
+      // 批量缩减上限时沿用原先从新到旧的删除通知顺序。
+      excess.reverse();
       for (const { id } of excess) this.erase(id, true);
       return excess.map(row => row.id);
     });

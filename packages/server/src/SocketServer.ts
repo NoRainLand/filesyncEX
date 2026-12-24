@@ -33,15 +33,16 @@ export class SocketServer {
 
     // 服务器侧心跳：每 30s 检查，超过 2 个周期未响应 pong 的连接判定失联并断开
     this.hbTimer = setInterval(() => {
+      let peersChanged = false;
       for (const c of this.conns.values()) {
         if (!c.alive) {
+          this.conns.delete(c.ws);
+          if (c.device) peersChanged = true;
           try {
             c.ws.terminate();
           } catch {
             /* noop */
           }
-          this.conns.delete(c.ws);
-          if (c.device) this.engine.setPeers(this.peerList());
           continue;
         }
         c.alive = false;
@@ -51,6 +52,7 @@ export class SocketServer {
           /* noop */
         }
       }
+      if (peersChanged) this.engine.setPeers(this.peerList());
     }, 30_000);
     this.hbTimer.unref?.();
   }
@@ -88,8 +90,9 @@ export class SocketServer {
       case "hello": {
         conn.device = frame.device;
         if (!this.engine.self) this.engine.self = frame.device;
-        const peers = this.peerList();
         const msgs = await this.engine.listMessages();
+        if (!this.conns.has(conn.ws)) return;
+        const peers = this.peerList();
         this.send(conn.ws, { type: "welcome", ack: true, generation: this.generation, self: frame.device, msgs, peers });
         this.engine.setPeers(peers);
         break;
@@ -126,7 +129,7 @@ export class SocketServer {
   }
 
   private handleClose(conn: Conn): void {
-    this.conns.delete(conn.ws);
+    if (!this.conns.delete(conn.ws)) return;
     if (conn.device) this.engine.setPeers(this.peerList());
     try {
       conn.ws.close();

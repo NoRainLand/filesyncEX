@@ -100,6 +100,20 @@ export async function apiUploadInit(input: InitUploadInput, signal?: AbortSignal
   return (await r.json()) as UploadInitResT;
 }
 
+function retryDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const cancel = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", cancel);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", cancel, { once: true });
+  });
+}
+
 export async function apiUploadChunk(uploadId: string, index: number, data: ArrayBuffer | Blob, signal?: AbortSignal): Promise<void> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= CHUNK_MAX_RETRIES; attempt++) {
@@ -128,31 +142,35 @@ export async function apiUploadChunk(uploadId: string, index: number, data: Arra
       lastErr = e;
       // 网络抖动/瞬时断连：退避后重试该分片（断点续传兜底，失败再整体中断）
       if (attempt < CHUNK_MAX_RETRIES) {
-        await new Promise((r) => setTimeout(r, 400 * Math.pow(2, attempt - 1)));
+        await retryDelay(400 * 2 ** (attempt - 1), signal);
       }
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error(`分片 ${index} 上传失败`);
 }
 
-export async function apiUploadComplete(uploadId: string): Promise<UploadCompleteResT> {
+export async function apiUploadComplete(uploadId: string, size = 0, signal?: AbortSignal): Promise<UploadCompleteResT> {
+  // 合并、校验和落盘按 16 MiB/s 估算，单次请求保留 1 至 20 分钟的等待窗口。
+  const timeout = Math.min(20 * 60_000, Math.max(60_000, size / (16 * 1024 * 1024) * 1000));
   let lastErr: unknown;
   for (let attempt = 1; attempt <= 3; attempt++) {
+    signal?.throwIfAborted();
+    const ctrl = new AbortController();
+    const abort = () => ctrl.abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(abort, timeout);
     try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 60_000);
-      let r: Response;
-      try {
-        r = await fetch(`/api/upload/complete/${uploadId}`, { method: "POST", signal: ctrl.signal });
-      } finally {
-        clearTimeout(timer);
-      }
+      const r = await fetch(`/api/upload/complete/${uploadId}`, { method: "POST", signal: ctrl.signal });
       if (!r.ok) throw new Error((await r.json()).error ?? "上传完成失败");
       return (await r.json()) as UploadCompleteResT;
     } catch (e) {
+      signal?.throwIfAborted();
       lastErr = e;
-      if (attempt < 3) await new Promise((r) => setTimeout(r, 500 * attempt));
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
     }
+    if (attempt < 3) await retryDelay(500 * attempt, signal);
   }
   throw lastErr instanceof Error ? lastErr : new Error("上传完成失败");
 }
@@ -319,7 +337,7 @@ export async function uploadFile(
   // 分片全部传完 ≠ 上传结束：服务端还要**组装 + 校验**（流式 SHA-256、改名落盘）。
   // 大文件这一步在机械盘上要 1~5 秒，客户端却停在 100% 不动 —— 会让人以为卡死，故单独上报一个阶段。
   onPhase?.("finishing");
-  const res = await apiUploadComplete(init.uploadId);
+  const res = await apiUploadComplete(init.uploadId, file.size, signal);
   try {
     localStorage.removeItem(cacheKey); localStorage.removeItem(cacheKey + "_size");
   } catch {

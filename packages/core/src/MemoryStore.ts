@@ -114,7 +114,10 @@ export class MemoryStore implements Store {
     return this.msgs.get(id);
   }
   async updateMessage(id: string, msg: MsgDataT): Promise<void> {
-    if (this.msgs.has(id)) this.insert(msg);
+    const current = this.msgs.get(id);
+    if (!current) return;
+    if (current.ts === msg.ts) this.msgs.set(id, msg);
+    else this.insert(msg);
   }
   async removeMessage(id: string): Promise<void> {
     this.erase(id);

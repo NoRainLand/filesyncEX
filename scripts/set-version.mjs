@@ -30,7 +30,7 @@ if (args.length !== 1) {
   process.exit(1);
 }
 const next = args[0].trim();
-if (!/^\d+\.\d+\.\d+/.test(next)) {
+if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(next)) {
   console.error("版本号格式应为 x.y.z（可带后缀，如 6.0.0-beta3）");
   process.exit(1);
 }
@@ -47,10 +47,6 @@ if (!current) {
   console.error("无法读取根 package.json 的当前版本");
   process.exit(1);
 }
-if (current === next) {
-  console.log(`当前版本已是 ${next}，无需修改`);
-  process.exit(0);
-}
 
 const files = [
   "package.json",
@@ -62,16 +58,30 @@ const files = [
   "README.md",
 ];
 
-let changed = 0;
-for (const rel of files) {
+// 先检查所有目标，再统一写入。避免替换依赖版本、历史记录和示例。
+const changes = files.map(rel => {
   const p = path.join(root, rel);
-  if (!fs.existsSync(p)) continue;
   const text = fs.readFileSync(p, "utf8");
-  const nextText = text.split(current).join(next);
-  if (nextText !== text) {
-    fs.writeFileSync(p, nextText, "utf8");
-    console.log(`  ✓ ${rel}`);
-    changed++;
+  const field = rel === "README.md"
+    ? /^([|] 版本 [|] `)[^`]+(` [|])/m
+    : /^(\s*"version"\s*:\s*")[^"]+(")/m;
+  if (!field.test(text)) throw new Error("找不到版本字段：" + rel);
+  const nextText = text.replace(field, (_, start, end) => start + next + end);
+  if (rel !== "README.md" && JSON.parse(nextText).version !== next) {
+    throw new Error("版本字段校验失败：" + rel);
   }
+  return { p, rel, text, nextText };
+}).filter(change => change.nextText !== change.text);
+
+const written = [];
+try {
+  for (const change of changes) {
+    fs.writeFileSync(change.p, change.nextText, "utf8");
+    written.push(change);
+    console.log("  ✓ " + change.rel);
+  }
+} catch (error) {
+  for (const change of written) fs.writeFileSync(change.p, change.text, "utf8");
+  throw error;
 }
-console.log(`版本已统一：${current} → ${next}（更新 ${changed} 个文件）`);
+console.log(`版本已统一：${current} → ${next}（更新 ${changes.length} 个文件）`);

@@ -4,16 +4,29 @@ export const parallelism = () => window.innerWidth <= 640 ? 2 : 3;
 
 /** 所有上传共享请求额度，同一个文件的后续分片排到其他等待者之后。 */
 let active = 0;
-const waiters: (() => void)[] = [];
+const waiters = new Set<() => void>();
 export async function transfer<T>(signal: AbortSignal, send: () => Promise<T>): Promise<T> {
   signal.throwIfAborted();
-  if (active >= parallelism()) await new Promise<void>(resolve => waiters.push(resolve));
-  else active++;
+  if (active >= parallelism()) {
+    await new Promise<void>((resolve, reject) => {
+      const cancel = () => {
+        waiters.delete(start);
+        reject(signal.reason);
+      };
+      const start = () => {
+        waiters.delete(start);
+        signal.removeEventListener("abort", cancel);
+        resolve();
+      };
+      waiters.add(start);
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+  } else active++;
   try {
     signal.throwIfAborted();
     return await send();
   } finally {
-    const next = active <= parallelism() ? waiters.shift() : undefined;
+    const next = active <= parallelism() ? waiters.values().next().value : undefined;
     if (next) next();
     else active--;
   }
@@ -68,15 +81,21 @@ export function unfinished(generation: string, delivered: Set<string>): SavedTas
 
 export class UploadQueue {
   private running = new Set<UploadRec>();
-  private waiting = new Set<UploadRec>();
+  private waiting = new Map<UploadRec, number>();
+  private pumpScheduled = false;
   constructor(private run: (rec: UploadRec, signal: AbortSignal) => Promise<void>) {}
 
   schedule(rec: UploadRec): void {
     if (!rec.file || rec.realId) return;
     rec.fail = rec.paused = false;
     rec.phase = "queued";
-    this.waiting.add(rec);
-    queueMicrotask(() => this.pump());
+    if (!this.waiting.has(rec)) this.waiting.set(rec, performance.now());
+    if (this.pumpScheduled) return;
+    this.pumpScheduled = true;
+    queueMicrotask(() => {
+      this.pumpScheduled = false;
+      this.pump();
+    });
   }
 
   stop(rec: UploadRec): void {
@@ -87,9 +106,19 @@ export class UploadQueue {
 
   private pump(): void {
     while (this.running.size < parallelism()) {
-      const eligible = [...this.waiting].filter(rec => ![...this.running].some(active =>
-        active.name === rec.name && active.size === rec.size && active.file?.lastModified === rec.file?.lastModified));
-      const next = eligible.sort((a, b) => a.size - b.size)[0];
+      // 短任务优先。等待满一分钟后按入队顺序调度，避免连续的小文件挤占名额。
+      const cutoff = performance.now() - 60_000;
+      const running = [...this.running];
+      let next: UploadRec | undefined;
+      for (const [rec, queuedAt] of this.waiting) {
+        if (running.some(active => active.name === rec.name && active.size === rec.size &&
+            active.file?.lastModified === rec.file?.lastModified)) continue;
+        if (queuedAt <= cutoff) {
+          next = rec;
+          break;
+        }
+        if (!next || rec.size < next.size) next = rec;
+      }
       if (!next) return;
       this.waiting.delete(next);
       this.running.add(next);

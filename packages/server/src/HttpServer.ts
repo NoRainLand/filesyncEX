@@ -374,7 +374,9 @@ export function createHttpApp(cfg: ServerConfig, engine: SyncEngine, uploads: Up
     const request = new AbortController();
     res.once("close", () => request.abort());
     const audio = await uploads.audio.get(key, file, true, request.signal).catch(() => undefined);
+    if (request.signal.aborted) return;
     if (audio?.path) {
+      uploads.audio.hold(audio.path, request.signal);
       res.type("audio/wav");
       return res.sendFile(audio.path, { dotfiles: "allow" });
     }
@@ -408,6 +410,7 @@ export function createHttpApp(cfg: ServerConfig, engine: SyncEngine, uploads: Up
     const request = new AbortController();
     res.once("close", () => request.abort());
     const audio = await uploads.audio.get(key, file, false, request.signal).catch(() => undefined);
+    if (request.signal.aborted) return;
     if (!audio) return res.status(415).json({ error: "音频解码失败" });
     res.json(audio.wave);
   });

@@ -5,7 +5,7 @@ import { Timeline } from "./controllers/timeline.js";
 import { positionMenu, renderMenu, type Menu } from "./ui/contextMenu.js";
 import { UploadQueue, remember, forget, unfinished } from "./controllers/uploads.js";
 import { html, unsafeCSS, LitElement, nothing } from "lit";
-import { copyImage, copyToClipboard } from "./clipboard.js";
+import { copyImage, copyToClipboard, pastedFiles, droppedImage } from "./clipboard.js";
 import type { DeviceInfoT, MsgDataT } from "@filesyncex/protocol";
 import { getDevice, saveDevice } from "./device.js";
 import { WsClient } from "./ws.js";
@@ -101,11 +101,12 @@ export class FilesyncApp extends LitElement {
   playingId: string | null = null;
   sheet: "attach" | "progress" | "settings" | "qr" | null = null;
   preview: { kind: string; msg: MsgDataT } | null = null;
-  /** 视频首帧封面（canvas 取帧 dataURL，key=消息 id；iOS/移动端不依赖 video 自动显示首帧） */
+  private returnFocus?: HTMLElement;
   /** 视频首帧封面（canvas 取帧 dataURL，key=消息 id）；ui/messages.ts 渲染时读取 */
   videoCovers = new Map<string, string>();
   nick = "";
-  httpUrl = "";
+  httpUrl = location.origin;
+  private healthRequest?: ReturnType<typeof fetchHealth>;
   /** 备选局域网地址（多网卡机器上首个地址未必可达，二维码面板列出备用） */
   lanIps: string[] = [];
   /** 服务器下发的上传限制（设置界面显示 + 上传前预检 + 失败分支判定；来自 /api/health） */
@@ -165,18 +166,21 @@ export class FilesyncApp extends LitElement {
   }
 
   private refreshHealth(): void {
-    this.qrDataUrl = "";
-    this.lanIps = [];
-    this.httpUrl = `${location.protocol}//${location.host}`;
     // 向服务器要真实局域网 IP（二维码/地址用真实地址，避免 127.0.0.1）
-    void fetchHealth(true).then((d) => {
-      if (d && d.lanIp && d.lanIp !== "127.0.0.1") {
-        this.httpUrl = `${location.protocol}//${d.lanIp}${d.port ? `:${d.port}` : ""}`;
-        // 备选地址：排除当前使用的主地址（多网卡/虚拟网卡时提示用户可改用哪个）
-        this.lanIps = (d.lanIps ?? []).filter((ip) => ip !== d.lanIp).map((ip) => `${location.protocol}//${ip}${d.port ? `:${d.port}` : ""}`);
+    const request = fetchHealth(true);
+    this.healthRequest = request;
+    void request.then((d) => {
+      if (this.healthRequest !== request || !this.isConnected || !d) return;
+      const address = (ip: string) => `${location.protocol}//${ip}${d.port ? `:${d.port}` : ""}`;
+      const lanIp = d.lanIp && d.lanIp !== "127.0.0.1" ? d.lanIp : undefined;
+      const url = lanIp ? address(lanIp) : location.origin;
+      this.lanIps = lanIp ? (d.lanIps ?? []).filter(ip => ip !== lanIp).map(address) : [];
+      if (url !== this.httpUrl) {
+        this.httpUrl = url;
+        this.qrDataUrl = "";
       }
-      if (d?.version) this.appVer = d.version;
-      if (d?.limits) this.limits = d.limits;
+      if (d.version) this.appVer = d.version;
+      if (d.limits) this.limits = d.limits;
       if (this.sheet === "qr") this.openQr();
     });
   }
@@ -187,13 +191,16 @@ export class FilesyncApp extends LitElement {
     void this.updateComplete.then(() => { if (this.isConnected) this.watchRows(); });
     this.ws = new WsClient(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`, {
       onConnecting: () => { this.connState = "connecting"; },
-      onOpen: (wasReconnecting) => {
+      onOpen: () => {
+        if (this.self) this.ws?.send({ type: "hello", device: this.self });
+      },
+      onReady: (wasReconnecting) => {
         this.refreshHealth();
         this.connState = "connected";
         this.notices = this.notices.filter((n) => n.level !== "shutdown" && n.level !== "maintenance" && n.level !== "disconnected" && n.level !== "reconnecting");
         if (wasReconnecting) this.flash(this.t("reconnect_success"));
-        if (this.self) this.ws?.send({ type: "hello", device: this.self });
       },
+      onExpired: count => this.flash(this.t("send_expired", { n: String(count) })),
       onClose: () => { this.connState = "disconnected"; },
       onRetry: (remaining) => {
         this.dismissNoticeLevel("reconnecting");
@@ -211,7 +218,7 @@ export class FilesyncApp extends LitElement {
         }
       },
       onDelivery: (id, state) => {
-        if (state === "sent") {
+        if (state === "sent" || state === "expired") {
           this.delivery.delete(id);
           this.msgs = this.msgs.filter(msg => msg.id !== id);
         } else this.delivery.set(id, state);
@@ -219,7 +226,6 @@ export class FilesyncApp extends LitElement {
       },
       onWelcome: (_s, msgs, peers, reset, generation) => {
         if (reset) {
-          this.closePreview();
           for (const rec of this.uploads) this.queue.stop(rec);
           this.uploads = [];
           this.visibleCount = 80;
@@ -236,17 +242,21 @@ export class FilesyncApp extends LitElement {
         }
         this.uploads = this.uploads.filter(rec => pending.has(rec.key));
         this.generation = generation;
-        for (const task of unfinished(generation, ids)) {
-          if (!this.uploads.some(rec => rec.msgId === task.msgId)) {
-            this.addTask({ ...task, key: "upload-" + task.msgId, paused: true, pct: 0 });
-          }
-        }
+        const existing = new Set(this.uploads.map(rec => rec.msgId));
+        const restored = unfinished(generation, ids)
+          .filter(task => !existing.has(task.msgId))
+          .map(task => ({ ...task, key: "upload-" + task.msgId, paused: true, pct: 0 }));
+        this.addTasks(restored);
         for (const rec of this.uploads) {
           remember(rec, generation);
           if (rec.fail && rec.file && !rec.paused) this.retryUpload(rec);
         }
         this.peers = peers;
-        if (!this.preview && history.state?.filesyncPreview) this.onPreviewHistory();
+        // 离线期间删除的媒体只会从快照中消失，关闭时只回退一次预览记录。
+        const previewId = this.preview?.msg.id;
+        if (previewId && (reset || !this.msgs.some(msg => msg.id === previewId))) {
+          this.closePreview();
+        } else if (!this.preview && history.state?.filesyncPreview) this.onPreviewHistory();
         if (reset || this.timeline.following) this.scrollToLatest();
       },
       onAdd: (msg) => { this.promote(msg); },
@@ -322,7 +332,7 @@ export class FilesyncApp extends LitElement {
   };
   /** ESC：依次关闭预览 → 设置/二维码弹层 → 代码模式 */
   private onKeyDown = (e: KeyboardEvent): void => {
-    if (e.key !== "Escape") return;
+    if (e.key !== "Escape" || e.isComposing || e.keyCode === 229) return;
     if (this.delBubble) { this.closeDelBubble(); return; }
     if (this.preview) { this.closePreview(); return; }
     if (this.sheet) { this.sheet = null; return; }
@@ -343,17 +353,18 @@ export class FilesyncApp extends LitElement {
     if (!this.codeMode) return;
     const target = (e.composedPath()[0] ?? e.target) as Node;
     const el = target instanceof Element ? target : null;
+    if (this.langOpen && !el?.closest(".lang-bar")) this.langOpen = false;
     if (el?.closest(".code-editor, .lang-bar, .send, .sendbtn, .bracebtn")) return;
     this.codeMode = false;
   };
   /** 全局滚轮：弹层/预览打开时不劫持；否则把滚轮统一转发到当前滚动容器 */
   private onHostWheel = (e: WheelEvent): void => {
-    if (this.sheet || this.preview) return; // 弹层/预览内部自己滚
+    if (e.ctrlKey || e.defaultPrevented || this.sheet || this.preview) return;
     if (this.codeMode && window.innerWidth <= 640) return; // 移动端代码模式屏蔽主界面滚轮
     const scroller = this.shadowRoot?.querySelector<HTMLElement>(window.innerWidth <= 640 ? ".list" : ".container");
     if (!scroller) return;
-    const inScroller = scroller.contains(e.target as Node);
-    if (!inScroller && scroller.scrollHeight > scroller.clientHeight) {
+    // 宿主收到的 target 是自定义元素本身，按真实路径保留编辑器与列表的原生滚动。
+    if (!e.composedPath().includes(scroller) && scroller.scrollHeight > scroller.clientHeight) {
       scroller.scrollTop += e.deltaY;
       e.preventDefault();
     }
@@ -375,26 +386,29 @@ export class FilesyncApp extends LitElement {
     this.scrollToLatest();
   }
 
+  private onComposerKeyDown(e: KeyboardEvent): void {
+    // 部分移动端输入法在选词结束时只保留 keyCode 229。
+    if (e.key !== "Enter" || e.isComposing || e.keyCode === 229 || e.repeat) return;
+    const code = e.currentTarget instanceof HTMLTextAreaElement;
+    if (code && !e.ctrlKey) return;
+    e.preventDefault();
+    if (!this.debounceKey("send", 600)) return;
+    if (code) this.sendCode();
+    else this.sendText();
+  }
+
   private sendText(): void {
     const t = this.text.trim();
     if (!t || !this.self) return;
     this.sendDraft({ kind: "text", text: t });
     this.text = "";
-    this.clearComposer();
   }
   private sendCode(): void {
     const c = this.codeText.trim();
     if (!c || !this.self) return;
     this.sendDraft({ kind: "code", code: { lang: this.codeLang, content: c } });
     this.codeText = "";
-    this.clearComposer();
     this.codeMode = false; // 发送后自动退出代码模式，变回普通输入
-  }
-  private clearComposer(): void {
-    const r = this.shadowRoot;
-    r?.querySelectorAll<HTMLInputElement>(".input").forEach((el) => (el.value = ""));
-    const ta = r?.querySelector<HTMLTextAreaElement>(".code-editor textarea");
-    if (ta && ta.value) ta.value = "";
   }
   private deleteMsg(id: string): void { this.ws?.send({ type: "del", id }); this.flash(this.t("msg_deleted")); }
 
@@ -514,11 +528,11 @@ export class FilesyncApp extends LitElement {
   /** 打开二维码弹层并生成真实二维码 */
   private openQr(): void {
     this.sheet = "qr";
-    if (!this.qrDataUrl) {
-      void import("qrcode").then(({ default: QRCode }) => QRCode.toDataURL(this.httpUrl, { width: 180, margin: 1, color: { dark: "#1a1a1a", light: "#ffffff" } }))
-        .then((url) => { this.qrDataUrl = url; })
-        .catch(() => { this.flash(this.t("qr_failed")); });
-    }
+    if (this.qrDataUrl) return;
+    const address = this.httpUrl;
+    void import("qrcode").then(({ default: QRCode }) => QRCode.toDataURL(address, { width: 180, margin: 1, color: { dark: "#1a1a1a", light: "#ffffff" } }))
+      .then(url => { if (address === this.httpUrl) this.qrDataUrl = url; })
+      .catch(() => { if (address === this.httpUrl && this.sheet === "qr") this.flash(this.t("qr_failed")); });
   }
 
   /* ---------- 上传 ---------- */
@@ -529,20 +543,23 @@ export class FilesyncApp extends LitElement {
     else for (const rec of this.uploads) if (rec.fail && !rec.paused) this.retryUpload(rec);
   };
 
-  private addTask(rec: UploadRec): void {
-    if (!this.self) return;
-    this.uploads = [...this.uploads, rec];
-    const placeholder: MsgDataT = {
-      id: rec.key, kind: rec.kind as MsgDataT["kind"], sender: this.self, ts: Date.now(),
+  private addTasks(tasks: UploadRec[]): void {
+    const sender = this.self;
+    if (!sender || !tasks.length) return;
+    const placeholders = tasks.map((rec): MsgDataT => ({
+      id: rec.key, kind: rec.kind as MsgDataT["kind"], sender, ts: Date.now(),
       file: { name: rec.name, size: rec.size },
-    };
-    this.msgs = [...this.msgs, placeholder];
+    }));
+    this.uploads = this.uploads.concat(tasks);
+    this.msgs = this.msgs.concat(placeholders);
   }
 
   private handleFiles(files: FileList | File[] | null): void {
-    if (!files) return;
+    if (!files || !this.self) return;
+    const tasks: UploadRec[] = [];
+    const resumable = this.uploads.filter(item => !item.file && !item.realId);
     for (const file of Array.from(files)) {
-      const restored = this.uploads.find(item => !item.file && !item.realId && item.name === file.name &&
+      const restored = resumable.find(item => !item.file && item.name === file.name &&
         item.size === file.size && item.modified === file.lastModified);
       if (restored) {
         restored.file = file;
@@ -552,17 +569,18 @@ export class FilesyncApp extends LitElement {
       const msgId = uploadMsgId();
       const rec: UploadRec = { key: "upload-" + msgId, msgId, name: file.name, size: file.size,
         kind: fileKind(file.name, file.type), file, pct: 0 };
-      this.addTask(rec);
+      tasks.push(rec);
       remember(rec, this.generation);
       this.queue.schedule(rec);
     }
+    this.addTasks(tasks);
     this.scrollToLatest();
   }
 
   private async executeUpload(rec: UploadRec, signal: AbortSignal): Promise<void> {
     if (!rec.file) return;
     try {
-      const result = await runUpload(rec, rec.file, () => { this.uploads = [...this.uploads]; }, signal,
+      const result = await runUpload(rec, rec.file, () => this.requestUpdate(), signal,
         () => remember(rec, this.generation));
       this.finishUpload(rec, result.msg);
     } catch (error) {
@@ -574,14 +592,14 @@ export class FilesyncApp extends LitElement {
       }
       rec.fail = true;
       rec.phase = undefined;
-      this.uploads = [...this.uploads];
+      this.requestUpdate();
       this.flash(this.t("upload_interrupted", { name: rec.name }));
     }
   }
 
   private pauseUpload(rec: UploadRec): void {
     this.queue.stop(rec);
-    this.uploads = [...this.uploads];
+    this.requestUpdate();
   }
 
   private cancelUpload(rec: UploadRec): void {
@@ -615,7 +633,7 @@ export class FilesyncApp extends LitElement {
     }
     rec.pct = 0;
     this.queue.schedule(rec);
-    this.uploads = [...this.uploads];
+    this.requestUpdate();
   }
 
   private onPaste = (event: ClipboardEvent): void => {
@@ -624,14 +642,7 @@ export class FilesyncApp extends LitElement {
     const target = event.composedPath()[0];
     if (target instanceof Element && target.closest("dialog, textarea, input:not(.input), [contenteditable]")) return;
 
-    // 在事件结束前取出文件。部分浏览器只在 items 中提供截图。
-    const files = Array.from(data.files);
-    if (!files.length) {
-      for (const item of Array.from(data.items)) {
-        const file = item.kind === "file" && item.getAsFile();
-        if (file) files.push(file);
-      }
-    }
+    const files = pastedFiles(data);
     if (!files.length) {
       if (data.types.includes("Files")) this.flash(this.t("empty_paste"));
       return;
@@ -648,17 +659,9 @@ export class FilesyncApp extends LitElement {
     const data = e.dataTransfer;
     if (!data) return;
     if (data.files.length) return this.handleFiles(data.files);
-    const fragment = document.createElement("template");
-    fragment.innerHTML = data.getData("text/html");
-    const source = fragment.content.querySelector("img")?.getAttribute("src")
-      ?? data.getData("text/uri-list").split(/\r?\n/).find(line => !line.startsWith("#"));
-    if (!source || !/^(https?:|data:image\/|blob:)/i.test(source)) return;
     try {
-      const response = await fetch(source, { credentials: "omit", referrerPolicy: "no-referrer" });
-      if (!response.ok || !response.headers.get("content-type")?.startsWith("image/")) throw Error();
-      const blob = await response.blob();
-      const ext = blob.type.split("/")[1]?.split("+")[0] ?? "png";
-      this.handleFiles([new File([blob], "image." + ext, { type: blob.type })]);
+      const file = await droppedImage(data);
+      if (file) this.handleFiles([file]);
     } catch { this.flash(this.t("upload_fail", { name: this.t("ft_image") })); }
   }
 
@@ -741,8 +744,8 @@ export class FilesyncApp extends LitElement {
       this.readyThumbs.add(url);
       this.requestUpdate();
     }
-    const done = this.uploads.filter((u) => u.settling && (u.thumbUrl ?? "") === url);
-    if (done.length) this.uploads = this.uploads.filter((u) => !done.includes(u));
+    const remaining = this.uploads.filter(u => !u.settling || (u.thumbUrl ?? "") !== url);
+    if (remaining.length !== this.uploads.length) this.uploads = remaining;
   }
 
   /* ---------- 预览 ---------- */
@@ -812,11 +815,26 @@ export class FilesyncApp extends LitElement {
   }
   protected willUpdate(): void {
     this.timeline.capture();
+    if (!this.codeMode) this.langOpen = false;
+    // 在背景变为 inert 之前记下打开弹窗的控件。
+    if (this.sheet || this.preview) {
+      const active = this.shadowRoot?.activeElement;
+      if (active instanceof HTMLElement && active.closest(".container")) this.returnFocus = active;
+    }
   }
   protected updated(changedProperties: Map<PropertyKey, unknown>): void {
     super.updated(changedProperties);
     this.timeline.bind(this.shadowRoot!);
     this.timeline.restore();
+    if (changedProperties.has("sheet") || changedProperties.has("preview")) {
+      if (this.preview || this.sheet) {
+        const close = this.preview ? ".viewer .close" : ".panel .ptitle";
+        this.shadowRoot?.querySelector<HTMLElement>(close)?.focus({ preventScroll: true });
+      } else {
+        this.returnFocus?.focus({ preventScroll: true });
+        this.returnFocus = undefined;
+      }
+    }
     if (changedProperties.has("msgs")) {
       const ids = new Set(this.msgs.map(msg => msg.id));
       this.timeline.prune(ids);
@@ -951,8 +969,9 @@ export class FilesyncApp extends LitElement {
   /* ---------- render ---------- */
   render() {
     const pv = this.preview;
+    const dialogOpen = !!(pv || this.sheet);
     return html`
-      <div class="container">
+      <div class="container" ?inert=${dialogOpen}>
       <header class="app">
         <div class="logo ${this.connState}" role="button" tabindex="0" title=${this.t("sheet_settings")} @click=${() => { if (this.debounceKey("settings", 300)) this.sheet = "settings"; }} @keydown=${(e: KeyboardEvent) => { if ((e.key === "Enter" || e.key === " ") && this.debounceKey("settings", 300)) { e.preventDefault(); this.sheet = "settings"; } }}>filesyncEX</div>
         <div class="spacer"></div>
@@ -964,10 +983,10 @@ export class FilesyncApp extends LitElement {
       <section class="upload" @drop=${this.onDrop} @dragover=${(e: DragEvent) => e.preventDefault()}>
         <div class="upload-row ${this.codeMode ? "code-mode" : ""}">
           <button class="btn btn-file" @click=${() => { if (this.debounceKey("file", 400)) this.shadowRoot?.querySelector<HTMLInputElement>(".file-input")?.click(); }}>${I_UP}${this.t("file")}</button>
-          <input class="input" .value=${this.text} placeholder=${this.t("input_placeholder")} @input=${(e: Event) => (this.text = (e.target as HTMLInputElement).value)} @keydown=${(e: KeyboardEvent) => { if (e.key === "Enter" && this.debounceKey("send", 600)) this.sendText(); }} />
+          <input class="input" .value=${this.text} placeholder=${this.t("input_placeholder")} @input=${(e: Event) => (this.text = (e.target as HTMLInputElement).value)} @keydown=${this.onComposerKeyDown} />
           <div class="code-editor ${this.codeMode ? "open" : ""}">
             <div class="ce-top">${renderLangBar(ctx(this), false)}</div>
-            <textarea .value=${this.codeText} placeholder=${this.t("code_placeholder")} @input=${(e: Event) => (this.codeText = (e.target as HTMLTextAreaElement).value)} @keydown=${(e: KeyboardEvent) => { if (e.ctrlKey && e.key === "Enter" && this.debounceKey("send", 600)) this.sendCode(); }}></textarea>
+            <textarea .value=${this.codeText} placeholder=${this.t("code_placeholder")} @input=${(e: Event) => (this.codeText = (e.target as HTMLTextAreaElement).value)} @keydown=${this.onComposerKeyDown}></textarea>
           </div>
           <button class="bracebtn ${this.codeMode ? "on" : ""}" title=${this.t("code_mode")} @click=${() => { if (this.debounceKey("codemode", 300)) { this.codeMode = !this.codeMode; this.focusCodeEditor(); } }}>&#123;&#125;</button>
           <button class="btn send" @click=${() => { if (this.debounceKey("send", 600)) this.codeMode ? this.sendCode() : this.sendText(); }}>${this.t("send")}</button>
@@ -987,17 +1006,17 @@ export class FilesyncApp extends LitElement {
       <footer class="composer ${this.codeMode ? "code-mode" : ""}">
         <div class="composer-inner">
           <button class="addbtn" title=${this.t("choose_file")} @click=${() => { if (this.debounceKey("file", 400)) this.shadowRoot?.querySelector<HTMLInputElement>(".file-input")?.click(); }}>${I_PLUS}</button>
-          <button class="bracebtn ${this.codeMode ? "on" : ""}" @click=${() => { if (this.debounceKey("codemode", 300)) { this.codeMode = !this.codeMode; this.focusCodeEditor(); } }}>&#123;&#125;</button>
+          <button class="bracebtn ${this.codeMode ? "on" : ""}" aria-label=${this.t("code_mode")} aria-pressed=${this.codeMode} @click=${() => { if (this.debounceKey("codemode", 300)) { this.codeMode = !this.codeMode; this.focusCodeEditor(); } }}>&#123;&#125;</button>
           ${this.codeMode
             ? renderLangBar(ctx(this), true)
-            : html`<input class="input" .value=${this.text} placeholder=${this.t("input_placeholder_mobile")} @input=${(e: Event) => (this.text = (e.target as HTMLInputElement).value)} @keydown=${(e: KeyboardEvent) => { if (e.key === "Enter" && this.debounceKey("send", 600)) this.sendText(); }} />`}
-          <button class="sendbtn" @click=${() => { if (this.debounceKey("send", 600)) this.codeMode ? this.sendCode() : this.sendText(); }}>${I_SEND}</button>
+            : html`<input class="input" .value=${this.text} placeholder=${this.t("input_placeholder_mobile")} @input=${(e: Event) => (this.text = (e.target as HTMLInputElement).value)} @keydown=${this.onComposerKeyDown} />`}
+          <button class="sendbtn" aria-label=${this.t("send")} @click=${() => { if (this.debounceKey("send", 600)) this.codeMode ? this.sendCode() : this.sendText(); }}>${I_SEND}</button>
         </div>
-        ${this.codeMode ? html`<div class="code-editor open"><textarea .value=${this.codeText} placeholder=${this.t("code_placeholder")} @input=${(e: Event) => (this.codeText = (e.target as HTMLTextAreaElement).value)} @keydown=${(e: KeyboardEvent) => { if (e.ctrlKey && e.key === "Enter" && this.debounceKey("send", 600)) this.sendCode(); }}></textarea></div>` : nothing}
+        ${this.codeMode ? html`<div class="code-editor open"><textarea .value=${this.codeText} placeholder=${this.t("code_placeholder")} @input=${(e: Event) => (this.codeText = (e.target as HTMLTextAreaElement).value)} @keydown=${this.onComposerKeyDown}></textarea></div>` : nothing}
       </footer>
       </div>
 
-      ${this.timeline.unread ? html`<button class="unread" @click=${this.scrollToLatest}>
+      ${this.timeline.unread ? html`<button class="unread" ?inert=${dialogOpen} @click=${this.scrollToLatest}>
         ${window.innerWidth <= 640 ? "↓" : "↑"} ${this.timeline.unread} ${this.t("unread")}</button>` : nothing}
       ${this.sheet ? this.renderSheet() : nothing}
       ${pv ? this.renderPreview(pv) : nothing}
@@ -1026,7 +1045,16 @@ export class FilesyncApp extends LitElement {
     } else if (s === "qr") {
       content = html`<div class="qrbox">${this.qrDataUrl ? html`<img src="${this.qrDataUrl}" alt=${this.t("qr")} />` : html`<div class="qr-loading">${this.t("qr_loading")}</div>`}</div><p>${this.t("qr_hint", { url: this.httpUrl })}</p>${this.lanIps.length ? html`<p class="muted">${this.t("qr_alt", { ips: this.lanIps.join(" / ") })}</p>` : nothing}`;
     }
-    return html`<div class="mask" @mousedown=${(e: MouseEvent) => { if (e.target === e.currentTarget) close(); }}><div class="panel-shell ${s === "qr" ? "qr" : ""} ${s === "settings" ? "settings-panel" : ""}"><div class="panel" @click=${(e: Event) => e.stopPropagation()}><div class="handle"></div><div class="ptitle" @click=${close}>${s === "attach" ? this.t("sheet_attach") : s === "progress" ? this.t("sheet_progress") : s === "settings" ? this.t("sheet_settings") : this.t("sheet_qr")}</div>${content}</div></div></div>`;
+    const title = this.t(`sheet_${s}`);
+    return html`<div class="mask" @mousedown=${(e: MouseEvent) => { if (e.target === e.currentTarget) close(); }}>
+      <div class="panel-shell ${s === "qr" ? "qr" : ""} ${s === "settings" ? "settings-panel" : ""}" role="dialog" aria-modal="true" aria-label=${title} ?inert=${!!this.preview}>
+        <div class="panel" @click=${(e: Event) => e.stopPropagation()}>
+          <div class="handle"></div>
+          <button type="button" class="ptitle" title=${this.t("close")} @click=${close}>${title}</button>
+          ${content}
+        </div>
+      </div>
+    </div>`;
   }
 
   private renderPreview(pv: { kind: string; msg: MsgDataT }) {
@@ -1035,10 +1063,23 @@ export class FilesyncApp extends LitElement {
     if (pv.kind === "image") body = html`<img class="ph" src="${f?.url ?? ""}" alt="" @mousedown=${(e: MouseEvent) => this.gestures.startDrag(e)} />`;
     else if (pv.kind === "video") body = html`<video class="ph" src="${f?.url ?? ""}" controls playsinline webkit-playsinline></video>`;
     else if (pv.kind === "audio") body = html`<audio class="ph" src="${f?.url ?? ""}" controls style="width:80%"></audio>`;
-    else if (pv.kind === "code") body = html`<div class="codeview">${renderCode(pv.msg.code?.content ?? "", pv.msg.code?.lang ?? "ts")}</div>`;
+    else if (pv.kind === "code") body = html`<div class="codeview" tabindex="0">${renderCode(pv.msg.code?.content ?? "", pv.msg.code?.lang ?? "ts")}</div>`;
     const title = pv.kind === "image" ? this.t("pv_image") : pv.kind === "video" ? this.t("pv_video") : pv.kind === "audio" ? this.t("pv_audio") : this.t("pv_code");
     const footBtn = pv.kind === "code" ? html`<button class="btn" @click=${() => { if (this.debounceKey("pv-action", 600)) this.previewAction(); }}>${this.t("copy")}</button>` : html`<button class="btn" @click=${() => { if (this.debounceKey("pv-action", 600)) this.previewAction(); }}>${this.t("download")}</button>`;
-    return html`<div class="viewer open"><div class="vtop"><span class="vt">${title}</span><button class="close" @click=${() => { if (this.debounceKey("pv-close", 300)) this.closePreview(); }}>✕</button></div><div class="vbody ${pv.kind === "image" ? "pv-img" : ""}" @click=${(e: Event) => { if (e.target === e.currentTarget && this.debounceKey("pv-close", 300)) this.closePreview(); }}>${body}</div><div class="vfoot">${footBtn}<button class="btn pink" @click=${() => { if (this.debounceKey("pv-del", 600)) { this.deleteMsg(pv.msg.id); this.closePreview(); } }}>${this.t("delete")}</button></div></div>`;
+    return html`<div class="viewer open" role="dialog" aria-modal="true" aria-label=${title}>
+      <div class="vtop">
+        <span class="vt">${title}</span>
+        <button class="close" aria-label=${this.t("close")} @click=${() => {
+          if (this.debounceKey("pv-close", 300)) this.closePreview();
+        }}>✕</button>
+      </div>
+      <div class="vbody ${pv.kind === "image" ? "pv-img" : ""}" @click=${(e: Event) => {
+        if (e.target === e.currentTarget && this.debounceKey("pv-close", 300)) this.closePreview();
+      }}>${body}</div>
+      <div class="vfoot">${footBtn}<button class="btn pink" @click=${() => {
+        if (this.debounceKey("pv-del", 600)) { this.deleteMsg(pv.msg.id); this.closePreview(); }
+      }}>${this.t("delete")}</button></div>
+    </div>`;
   }
 }
 

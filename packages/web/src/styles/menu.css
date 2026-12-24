@@ -3,7 +3,7 @@
 .del-bubble.text-actions { display: flex; padding: 5px; --bubble-bg: var(--surface); height: 56px; }
 .text-actions button {
   flex: 1; display: flex; align-items: center; justify-content: center; gap: 7px;
-  color: var(--primary); background: transparent; border: 0; border-radius: 8px;
+  color: var(--primary-text); background: transparent; border: 0; border-radius: 8px;
   font: 600 15px var(--mono); cursor: pointer;
 }
 .text-actions button:active { background: var(--surface-2); }

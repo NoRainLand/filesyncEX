@@ -362,7 +362,9 @@ pnpm test                      # 可选：版本号唯一来源用例会校验�
 
 在项目根目录运行 `pnpm run release`，按回车接受建议的补丁版本，或输入更高的三段版本号。核对当前分支、待推送提交和文件列表后输入 `y`。脚本会提交已跟踪的修改和已暂存的新文件，同时推送当前分支与版本标签到 `origin`。新文件请先用 `git add` 暂存。推送失败时按提示重试同一标签。
 
-推送 `main` 会运行 CI，推送版本标签会触发 `.github/workflows/release.yml`。可在 GitHub → Actions → Build and Release 查看进度。
+如果提交成功后创建标签或推送失败，按提示运行 `pnpm run release --resume <提交哈希>`。脚本会核对当前提交和版本标签，复用原发布提交。
+
+普通推送 `main` 会运行 CI。发布脚本同时推送分支和标签时，Actions 可能显示两条记录。分支任务确认发布标签指向同一提交后，由 Build and Release 统一执行构建、服务端测试和浏览器回归测试。检查通过后，Windows 和 Linux 都从该提交打包。可在 GitHub → Actions → Build and Release 查看进度。
 
 GitHub 收到 `v6.7.2` 标签后，会自动使用 Node 24 和 pnpm 10.15，运行测试，并行构建 Windows x64 与 Linux x64 产物，最后创建 `filesyncEX v6.7.2` Release 并上传两个文件。标签必须与根 `package.json` 的版本完全一致。
 

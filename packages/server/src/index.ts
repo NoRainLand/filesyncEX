@@ -321,6 +321,7 @@ export async function run(opts: RunOptions = {}): Promise<RunResult> {
       httpServer.close(() => r());
       httpServer.closeAllConnections();
     });
+    await uploads.audio.close();
     await engine.close();
     if (lockFile) {
       try {

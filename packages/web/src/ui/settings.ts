@@ -8,7 +8,10 @@ export function renderSettings(app: FilesyncApp) {
   return html`<div class="settings">
     <!-- 连接 -->
     <p class="st-sec">${app.t("st_conn")}</p>
-    <div class="st-conn"><span class="dot ${app.connState}"></span><b style="color:var(${app.connState === "connected" ? "--primary" : app.connState === "connecting" ? "--warn" : "--danger"})">${app.connState === "connected" ? app.t("connected") : app.connState === "connecting" ? app.t("connecting") : app.t("disconnected")}</b><span class="muted">${app.t("lan")}</span></div>
+    <div class="st-conn ${app.connState}">
+      <span class="dot ${app.connState}"></span><b>${app.t(app.connState)}</b>
+      <span class="muted">${app.t("lan")}</span>
+    </div>
     <p class="muted address"><span>${app.t("http_label")}</span><code>${app.httpUrl}</code></p>
     <p class="muted address"><span>${app.t("ws_label")}</span><code>${wsUrl}</code></p>
     <hr />
@@ -16,7 +19,18 @@ export function renderSettings(app: FilesyncApp) {
     <p class="st-sec">${app.t("st_nick")}</p>
     <p class="st-note">${app.t("st_nicknote")}</p>
     <label>${app.t("my_nick")}
-      <input class="field" .value=${app.nick} maxlength="10" placeholder=${app.t("nick_placeholder")} @input=${(e: Event) => (app.nick = (e.target as HTMLInputElement).value.replace(/[^A-Za-z0-9_]/g, ""))} @keydown=${(e: KeyboardEvent) => { if (e.key === "Enter" && app.debounceKey("rename", 600)) app.rename(); }} />
+      <input class="field" .value=${app.nick} maxlength="10" placeholder=${app.t("nick_placeholder")}
+        autocapitalize="none" spellcheck="false" enterkeyhint="done"
+        @input=${(e: InputEvent) => {
+          if (e.isComposing) return;
+          const input = e.currentTarget as HTMLInputElement;
+          const value = input.value.replace(/[^A-Za-z0-9_]/g, "");
+          if (value !== input.value) input.value = value;
+          app.nick = value;
+        }}
+        @keydown=${(e: KeyboardEvent) => {
+          if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && !e.repeat && app.debounceKey("rename", 600)) app.rename();
+        }} />
     </label>
     <div class="fp-row"><span class="fp-label">${app.t("device_fp")}</span><code class="fp">${app.self?.deviceId ?? ""}</code></div>
     ${app.limits ? html`<p class="muted">${app.t("upload_limit", { size: fmtLimitBytes(app.limits.maxFileSize), chunkMin: fmtLimitBytes(app.limits.chunkSizeMin), chunkMax: fmtLimitBytes(app.limits.chunkSizeMax) })}</p>` : nothing}

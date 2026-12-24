@@ -16,20 +16,49 @@ export class AudioCache {
   private jobs = new Map<string, Job>();
   private tail = Promise.resolve();
   private bytes = 0;
+  private readers = new Map<string, number>();
+  private retired = new Set<string>();
+  private removals = new Set<Promise<void>>();
 
   constructor(private directory: string) {}
 
   drop(key: string): void {
     this.jobs.get(key)?.controller.abort();
     this.jobs.delete(key);
+    this.evict(key);
+  }
+
+  private evict(key: string): void {
     const old = this.entries.get(key);
     this.bytes -= old?.wav?.length ?? 0;
     this.entries.delete(key);
-    if (old?.path) void fs.promises.rm(old.path, { force: true }).catch(() => undefined);
+    if (!old?.path) return;
+    if (this.readers.has(old.path)) this.retired.add(old.path);
+    else this.removeTemporary(old.path);
+  }
+
+  private removeTemporary(file: string): void {
+    const cleanup = fs.promises.rm(file, { force: true }).catch(() => undefined);
+    this.removals.add(cleanup);
+    void cleanup.then(() => this.removals.delete(cleanup));
+  }
+
+  /** 正在发送的 WAV 即使被 LRU 淘汰，也等最后一个响应结束再删除。 */
+  hold(file: string, signal: AbortSignal): void {
+    if (signal.aborted) return;
+    this.readers.set(file, (this.readers.get(file) ?? 0) + 1);
+    signal.addEventListener("abort", () => {
+      const count = this.readers.get(file)! - 1;
+      if (count) this.readers.set(file, count);
+      else {
+        this.readers.delete(file);
+        if (this.retired.delete(file)) this.removeTemporary(file);
+      }
+    }, { once: true });
   }
 
   owns(file: string): boolean {
-    return [...this.entries.values()].some(entry => entry.path === file);
+    return this.readers.has(file) || [...this.entries.values()].some(entry => entry.path === file);
   }
 
   clear(): void {
@@ -37,7 +66,14 @@ export class AudioCache {
     for (const key of this.entries.keys()) this.drop(key);
   }
 
+  async close(): Promise<void> {
+    this.clear();
+    await this.tail;
+    await Promise.all(this.removals);
+  }
+
   get(key: string, file: string, stream: boolean, signal?: AbortSignal): Promise<Audio | undefined> {
+    if (signal?.aborted) return Promise.resolve(undefined);
     const cached = this.entries.get(key);
     if (cached && (!stream || cached.wav || cached.path)) {
       this.entries.delete(key);
@@ -91,7 +127,8 @@ export class AudioCache {
       this.entries.delete(key);
       this.entries.set(key, entry);
       this.bytes += entry.wav?.length ?? 0;
-      while (this.bytes > MAX_BYTES || this.entries.size > 8) this.drop(this.entries.keys().next().value!);
+      // 淘汰波形缓存时，可能已有同一文件的转码任务在等待执行。
+      while (this.bytes > MAX_BYTES || this.entries.size > 8) this.evict(this.entries.keys().next().value!);
       return entry;
     } catch (error) {
       if (!job.controller.signal.aborted) throw error;

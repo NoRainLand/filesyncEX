@@ -11,15 +11,18 @@ export async function runUpload(rec: UploadRec, file: File, refresh: () => void,
   signal.throwIfAborted();
   return uploadFile(file, (sent, total) => {
     if (signal.aborted || rec.realId) return;
-    rec.pct = total ? Math.min(100, Math.floor(sent * 100 / total)) : 0;
+    const pct = total ? Math.min(100, Math.floor(sent * 100 / total)) : 0;
+    if (rec.pct === pct) return;
+    rec.pct = pct;
     if (rec.pct > 0) rec.phase = undefined;
     refresh();
   }, rec.coverKey, phase => {
-    if (signal.aborted || rec.realId) return;
+    if (signal.aborted || rec.realId || rec.phase === phase) return;
     rec.phase = phase;
     if (phase === "finishing") rec.pct = 100;
     refresh();
   }, rec.msgId, bytes => {
+    if (signal.aborted || rec.realId) return;
     const pct = Math.floor(bytes * 100 / file.size);
     if (pct === rec.verifyPct) return;
     rec.verifyPct = pct;
