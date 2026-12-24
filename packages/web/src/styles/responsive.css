@@ -30,7 +30,7 @@
   /* 触摸命中缩略图容器，避免浏览器接管图片长按。底部操作栏在覆盖层之上。 */
   .card.img .thumb img, .card.video .vthumb :is(img, video) { pointer-events: none; -webkit-user-drag: none; }
   .card.img .thumb::before { content: ""; position: absolute; inset: 0; z-index: 1; }
-  .card.upload-ph.image .ph-body { aspect-ratio: 4 / 3; }
+  .card.upload-ph.image { aspect-ratio: 4 / 3; }
   /* 移动端底部输入条：{} 压输入框右上角，输入框让位 */
   .composer-inner { position: relative; }
   .composer-inner .bracebtn { position: absolute; top: 0; right: 48px; z-index: 5; width: 40px; height: 40px; }

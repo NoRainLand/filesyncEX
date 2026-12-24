@@ -246,30 +246,25 @@ function renderMsg(app: AppCtx, m: MsgDataT, rec?: UploadRec): unknown {
           : fileLabel(f?.name, app.t("upload_ph"))}
         <span class="size">${f ? fmtSize(f.size) : ""}</span>
       </div>`;
-      // 操作行（同真实消息 .ops：下载占位按钮）。必须用**与真实卡完全相同**的按钮样式
-      // （真实卡是 .btn，没有 .secondary 的 1px 边框）—— 差 2px 就会让占位卡比真实卡矮/高一截。
-      const ops = html`<div class="ph-ops"><span class="btn ph-down">${I_DOWN}${app.t("download")}</span></div>`;
-      // 图片/视频卡的真实结构是「16:9 主体 + 绝对定位的 .ovl（文件名行 + 按钮行）」，占位卡照此排布；
-      // 文件/音频卡的真实结构是「主体（自带文件名）+ .ops」，所以占位卡**不加**信息行 ——
-      // 多一行就会让占位卡比真实卡高出一行（实测 29px），揭层时就是一次高度跳动。
-      // settling 阶段还要把真实卡片一起盖住（.ph-cover）：磨砂层是半透明的，否则会看到两套内容叠在一起。
       return html`<div class="msg">
         <div class="avatar">${(m.sender.deviceName[0] ?? "?").toUpperCase()}</div>
         <div class="body">
           <div class="head"><span class="who">${m.sender.deviceName}</span><time>${fmtTime(m.ts)}</time></div>
-          <div class="task-line">
-            <span>${rec?.name}</span>
-            ${rec && !spinning && !settling ? html`
-              ${rec.paused || failed
-                ? html`<button class="task-resume" @click=${() => app.retryUpload(rec)}>${app.t(rec.file ? "resume" : "reselect")}</button>`
-                : html`<button class="task-pause" @click=${() => app.pauseUpload(rec)}>${app.t("pause")}</button>`}
-              <button class="task-cancel" @click=${() => app.cancelUpload(rec)}>${app.t("cancel")}</button>` : nothing}
-          </div>
+          <div class="task-line">${rec?.name}</div>
           <div class="card upload-ph ${uk} ${retryable ? "retry" : ""} ${settling ? "settling" : ""}" @click=${retryable ? () => { void app.retryUpload(rec!); } : undefined}>
             ${settling ? html`<div class="ph-cover"></div>` : ""}
             ${phBody}
             ${media ? mm : ""}
-            ${ops}
+            <div class="ops ph-ops" @click=${(e: Event) => {
+              // 保留失败卡片空白处点击重试，按钮操作只触发一次。
+              if (e.target instanceof Element && e.target.closest("button")) e.stopPropagation();
+            }}>
+              ${rec && !spinning && !settling ? html`
+                ${rec.paused || failed
+                  ? html`<button class="btn task-resume" @click=${() => app.retryUpload(rec)}>${app.t(rec.file ? "resume" : "reselect")}</button>`
+                  : html`<button class="btn task-pause" @click=${() => app.pauseUpload(rec)}>${app.t("pause")}</button>`}
+                <button class="btn task-cancel" @click=${() => app.cancelUpload(rec)}>${app.t("cancel")}</button>` : nothing}
+            </div>
           </div>
         </div>
       </div>`;
