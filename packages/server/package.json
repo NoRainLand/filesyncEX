@@ -1,6 +1,6 @@
 {
   "name": "@filesyncex/server",
-  "version": "6.7.4",
+  "version": "6.7.5",
   "private": true,
   "license": "GPL-2.0-or-later",
   "type": "module",
