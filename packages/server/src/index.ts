@@ -9,13 +9,15 @@ import { createRequire } from "node:module";
 import { WebSocketServer } from "ws";
 import { MemoryStore, SqliteStore, SyncEngine, type SqliteLike, type Store } from "@filesyncex/core";
 import { loadConfig, type ServerConfig } from "./config.js";
-import { createHttpApp } from "./HttpServer.js";
+import { createHttpApp, type SystemOps } from "./HttpServer.js";
 import { SocketServer } from "./SocketServer.js";
 import { UploadService } from "./upload.js";
 import { lanAddress, lanAddresses } from "./net.js";
 import { APP_VERSION } from "./version.js";
+export { launchPackaged } from "./launcher.js";
 
 export interface RunResult {
+  dataDir: string;
   httpPort: number;
   wsPort: number;
   httpUrl: string;
@@ -29,6 +31,7 @@ export interface RunResult {
 }
 
 export interface RunOptions {
+  setSavePath?: SystemOps["setSavePath"];
   config?: Partial<ServerConfig>;
   /** 打印本地/局域网地址 */
   verbose?: boolean;
@@ -238,6 +241,7 @@ export async function run(opts: RunOptions = {}): Promise<RunResult> {
   // 系统操作（关闭/重置）：close 在下方定义，用占位引用，运行时端点调用时已就绪
   let shutdownImpl: (() => Promise<void>) | undefined;
   const systemOps = {
+    setSavePath: opts.setSavePath,
     /** 优雅关闭服务器并退出进程 */
     shutdown: async (): Promise<void> => {
       await shutdownImpl?.();
@@ -333,6 +337,6 @@ export async function run(opts: RunOptions = {}): Promise<RunResult> {
   };
   shutdownImpl = close; // 系统操作（关闭/重置）在服务器运行后引用优雅关闭
 
-  return { httpPort, wsPort: httpPort, httpUrl, wsUrl, engine, uploads, close, broadcastNotice: (level, message) => wsServer.broadcastNotice(level, message) };
+  return { dataDir: cfg.dataDir, httpPort, wsPort: httpPort, httpUrl, wsUrl, engine, uploads, close, broadcastNotice: (level, message) => wsServer.broadcastNotice(level, message) };
 }
 

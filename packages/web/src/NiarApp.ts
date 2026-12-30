@@ -90,6 +90,19 @@ export class NiarApp {
             });
     }
 
+    /** 设置打包应用的保存根目录，重启应用时执行复制和切换。 */
+    public static async setSavePath(directory: string, copy = true): Promise<Record<string, unknown>> {
+        const response = await authFetch("/api/sys/save-path", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ directory, copy }),
+        });
+        const result = await response.json() as Record<string, unknown>;
+        if (result.ok) console.log("[目录] 下次启动时生效", result.directory, copy ? "复制配置和数据" : "直接使用目标目录");
+        else console.warn("[目录] 设置失败", result.error);
+        return result;
+    }
+
     /**
      * 2. 打包当前所有数据（消息数据库 + 全部文件）为 zip，以日期命名并下载。
      */
@@ -190,6 +203,7 @@ export class NiarApp {
             ["NiarApp.joke()", "获取一条冷笑话"],
             ["NiarApp.autostart(0|1)", "开机自启：1 开启 / 0 取消，完成后打印结果（仅打包模式）"],
             ["NiarApp.autostartStatus()", "查询开机自启状态并打印（仅打包模式）"],
+            ["NiarApp.setSavePath(绝对路径, copy = true)", "本机打包应用下次启动时切换保存根目录，默认复制配置和数据"],
             ["NiarApp.exportData()", "打包所有数据（消息数据库 + 全部文件）为 zip 并下载"],
             ["NiarApp.downloadApp()", "下载服务器本体 exe（仅打包模式）"],
             ["NiarApp.shutdown()", "关闭服务器（优雅关闭并退出）"],

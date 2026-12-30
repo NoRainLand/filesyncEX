@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| 版本 | `6.8.0` |
+| 版本 | `7.0.0` |
 | 语言 / 运行环境 | TypeScript；**开发请用 Node 24**（见[开发环境要求](#开发环境要求重要)），支持 Windows x64 和 Linux x64 单文件打包 |
 | 包管理 | pnpm workspace（5 包 monorepo） |
 | 授权 | GPL-2.0-or-later |
@@ -97,7 +97,15 @@ pnpm run dev:web
 
 ## 配置项
 
-配置文件 `serverConfig.json` 放在**进程工作目录**（exe 双击启动时会先 chdir 到 exe 所在目录）：
+**从 6.x 及更早版本升级时，请先退出旧程序，把 7.0.0 放在原程序所在目录，再首次启动。** 这样可以沿用原来的 `serverConfig.json` 和 `data/`。首次从其他位置启动会使用新程序所在目录。若已启动过，可用下方的 `setSavePath(旧目录, false)` 切回原目录。
+
+从 7.0.0 开始，打包应用按系统用户共享启动记录。再次启动时即使可执行文件换了位置，也会沿用已记录的配置和数据目录。Windows 已开启的 filesyncEX 自启项会在新程序成功启动后更新。启动记录位于 Windows 的 `%LOCALAPPDATA%\filesyncEX\launcher.db` 或 Linux 的 `$XDG_STATE_HOME/filesyncEX/launcher.db`（默认位于 `~/.local/state` 下）。
+
+同一用户重复启动时，保留正在运行的同版或高版本。新版会请求低版本正常退出，传输或备份繁忙时最多等待 30 秒。6.x 及更早版本没有共享启动记录，无法参与跨目录单实例互斥、版本接管和保存目录同步，也无法使用 `NiarApp.setSavePath`。开发环境仍沿用各自的工作目录。
+
+在运行应用的电脑上打开网页，在浏览器控制台执行 `await NiarApp.setSavePath("D:/filesyncEX-data")`。下次启动时会将配置、消息库和附件复制到新的空目录，原目录保留。使用 `await NiarApp.setSavePath("D:/filesyncEX-data", false)` 可直接使用已有目录或从空目录开始。修改保存路径后请重启应用，查看终端的 `[目录]` 提示。
+
+配置文件 `serverConfig.json` 位于当前保存根目录，相对路径以此目录为基准。
 
 ```jsonc
 {

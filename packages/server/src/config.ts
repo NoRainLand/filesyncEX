@@ -77,10 +77,10 @@ export type ResolvedConfig = ServerConfig & {
 };
 
 /** 从 serverConfig.json（cwd）读取并合并默认值，归一化相对路径为绝对路径 */
-export function loadConfig(overrides?: Partial<ServerConfig>): ResolvedConfig {
+export function loadConfig(overrides?: Partial<ServerConfig>, root = process.cwd()): ResolvedConfig {
   let file: Partial<ServerConfig> = {};
   try {
-    const p = path.resolve(process.cwd(), "serverConfig.json");
+    const p = path.resolve(root, "serverConfig.json");
     if (fs.existsSync(p)) {
       const raw = JSON.parse(fs.readFileSync(p, "utf8")) as Record<string, unknown>;
       // 旧配置兼容：早期版本用固定的 `chunkSize`，现在改为按文件大小动态切片（chunkSizeMin/Max）。
@@ -103,7 +103,7 @@ export function loadConfig(overrides?: Partial<ServerConfig>): ResolvedConfig {
     ...overrides,
     ...(process.env.FSEX_HTTP_PORT ? { httpPort: envPort(process.env.FSEX_HTTP_PORT, 4100) } : {}),
   });
-  const abs = (p: string) => path.resolve(process.cwd(), p);
+  const abs = (p: string) => path.resolve(root, p);
   const dataDir = abs(cfg.dataDir);
   // 一致性校验 ①：直传阈值不能超过单文件上限（否则 > 上限的文件会走进直传再被拒，错误信息自相矛盾）
   if (cfg.maxFileSize > 0 && cfg.directUpload > cfg.maxFileSize) {

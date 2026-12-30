@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
+import { readAutostart, setAutostart } from "./autostart.js";
 import type { ServerConfig } from "./config.js";
 import type { UploadService } from "./upload.js";
 import { SyncEngine } from "@filesyncex/core";
@@ -28,6 +28,7 @@ function toBuffer(body: unknown): Buffer | null {
  *  - /api/msgs（历史 REST 兜底）、/api/health
  */
 export interface SystemOps {
+  setSavePath?: (directory: string, copy: boolean) => string;
   /** 优雅关闭服务器并退出进程 */
   shutdown: () => Promise<void>;
   /** 重置服务器：清空全部数据并软重启 */
@@ -52,6 +53,7 @@ export function createHttpApp(cfg: ServerConfig, engine: SyncEngine, uploads: Up
       ok: true,
       name: "filesyncEX",
       version: APP_VERSION,
+      ...(systemOps?.setSavePath ? { appPid: process.pid } : {}),
       lanIp: lanAddress(),
       /** 全部可用局域网地址（多网卡机器上首个未必可达，前端可提示备用地址） */
       lanIps: lanAddresses(),
@@ -193,18 +195,6 @@ export function createHttpApp(cfg: ServerConfig, engine: SyncEngine, uploads: Up
   /** 是否 pkg 打包运行（pkg 注入全局 process.pkg）；开发模式为 false */
   const isPackaged = (): boolean => !!((process as unknown as { pkg?: unknown }).pkg);
 
-  /** 解析 reg 命令错误：Windows 中文系统 stderr 为 GBK 编码，需转 UTF-8 否则日志乱码（TextDecoder gbk 由 Node ICU 内置，零依赖） */
-  const regErrorText = (e: unknown): string => {
-    const err = e as { stderr?: Buffer | string; message?: string };
-    const raw = err.stderr ?? err.message ?? "";
-    try {
-      const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw));
-      return new TextDecoder("gbk").decode(buf).trim() || "未知错误";
-    } catch {
-      return String(raw);
-    }
-  };
-
   /* 以下 /api/sys/*、/api/data/export、/api/app/download 均为**本机管理能力**（关机/清库/改自启/导出全部数据/下载本体），
      统一挂 requireAdmin 守卫（令牌 + 来源校验），防止局域网内任意页面跨站触发。 */
 
@@ -214,46 +204,52 @@ export function createHttpApp(cfg: ServerConfig, engine: SyncEngine, uploads: Up
     if (process.platform !== "win32") return res.status(501).json({ error: "当前平台不支持注册表开机自启（仅 Windows）" });
     const action = Number((req.body as { action?: number } | undefined)?.action ?? 1);
     const exe = process.execPath;
-    const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     try {
-      if (action === 1) {
-        execFileSync("reg", ["add", RUN_KEY, "/v", "filesyncEX", "/t", "REG_SZ", "/d", exe, "/f"], { stdio: "pipe" });
-        console.log(`[sys] 开启开机自启：${exe}（来自 ${req.ip}）`);
-        res.json({ ok: true, enabled: true, exe });
-      } else {
-        execFileSync("reg", ["delete", RUN_KEY, "/v", "filesyncEX", "/f"], { stdio: "pipe" });
-        console.log(`[sys] 取消开机自启：${exe}（来自 ${req.ip}）`);
-        res.json({ ok: true, enabled: false, exe });
-      }
-    } catch (e) {
-      const msg = regErrorText(e);
-      console.warn(`[sys] 开机自启操作失败（${action === 1 ? "开启" : "取消"}）: ${msg}`);
-      res.status(500).json({ error: "操作开机自启失败: " + msg });
+      setAutostart(action === 1);
+      console.log("[自启]", action === 1 ? "开启" : "取消", exe);
+      res.json({ ok: true, enabled: action === 1, exe });
+    } catch (error) {
+      console.warn("[自启] 操作失败", error);
+      res.status(500).json({ error: String(error) });
     }
   });
 
-  /** 查询当前 exe 开机自启状态（读取 HKCU Run 键）。用 spawnSync：reg 失败（非 0 退出）不抛异常，避免 GBK stderr 进入任何日志；仅 Windows */
   app.get("/api/sys/autostart", requireAdmin, (_req, res) => {
     if (!isPackaged()) return res.status(400).json({ error: "开发模式无开机自启状态（需先打包为 exe）" });
     if (process.platform !== "win32") return res.status(501).json({ error: "当前平台不支持注册表开机自启（仅 Windows）" });
-    const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-    let enabled = false;
     try {
-      const r = spawnSync("reg", ["query", RUN_KEY, "/v", "filesyncEX"], { encoding: "buffer" });
-      if (r.status === 0 && r.stdout) {
-        const out = r.stdout.toString("utf8");
-        const m = /filesyncEX\s+REG_SZ\s+(.+)/.exec(out);
-        const value = m?.[1]?.trim().replace(/^"|"$/g, "");
-        enabled = !!value && value === process.execPath; // 值必须是当前 exe 才视为已开启
-      }
-    } catch {
-      enabled = false; // 读取异常 → 未开启
+      const enabled = readAutostart()?.toLowerCase() === process.execPath.toLowerCase();
+      res.json({ ok: true, enabled, exe: process.execPath });
+    } catch (error) {
+      console.warn("[自启] 查询失败", error);
+      res.status(500).json({ error: String(error) });
     }
-    res.json({ ok: true, enabled, exe: process.execPath });
+  });
+
+  app.post("/api/sys/save-path", requireAdmin, (req, res) => {
+    if (!isPackaged() || !systemOps?.setSavePath) return res.status(400).json({ error: "仅打包应用支持切换保存目录" });
+    const { remoteAddress, localAddress } = req.socket;
+    if (remoteAddress !== localAddress && !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(remoteAddress ?? "")) {
+      return res.status(403).json({ error: "请在服务器电脑通过 localhost 打开网页后操作" });
+    }
+    try {
+      const { directory, copy = true } = req.body ?? {};
+      if (typeof directory !== "string" || typeof copy !== "boolean") throw new Error("请提供绝对路径和布尔值");
+      const root = systemOps.setSavePath(directory, copy);
+      res.json({ ok: true, directory: root, copy, restartRequired: true });
+    } catch (error) {
+      console.warn("[目录] 设置失败", String(error));
+      res.status(400).json({ error: String(error) });
+    }
   });
 
   /** 关闭服务器（优雅关闭并退出进程） */
   app.post("/api/sys/shutdown", requireAdmin, (req, res) => {
+    if (req.body?.upgrade && isPackaged()) {
+      if (!systemOps?.setSavePath || req.body.pid !== process.pid) return res.sendStatus(400);
+      if (uploads.busy) return res.status(409).json({ error: "正在传输或备份，稍后再接管" });
+      console.log("[实例] 收到新版接管请求", req.body.upgrade);
+    }
     console.log(`[sys] 关闭服务器（来自 ${req.ip}）`);
     res.json({ ok: true });
     setTimeout(() => { void systemOps?.shutdown(); }, 300); // 先回响应再关闭

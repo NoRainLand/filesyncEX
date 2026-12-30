@@ -13,10 +13,12 @@ describe("版本号唯一来源", () => {
   });
 
   it("源码里不再残留写死的版本号字面量", () => {
+    // 排除 IP 地址或更长数字中的局部匹配，例如 127.0.0.1 中的 7.0.0。
+    const literal = new RegExp("(?<![0-9.])" + pkg.version.replaceAll(".", "\\.").replaceAll("+", "\\+") + "(?![0-9]|[.][0-9])");
     const sources = ["packages/server/src/HttpServer.ts", "packages/server/src/index.ts", "packages/web/src/main.ts", "packages/web/src/app.ts"];
     for (const rel of sources) {
       const text = fs.readFileSync(path.join(rootDir, rel), "utf8");
-      expect(text.includes(pkg.version)).toBe(false);
+      expect(literal.test(text)).toBe(false);
     }
   });
 
