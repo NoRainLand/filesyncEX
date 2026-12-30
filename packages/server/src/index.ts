@@ -216,7 +216,7 @@ export async function run(opts: RunOptions = {}): Promise<RunResult> {
   } : undefined;
   const engine = new SyncEngine(store, { historyLimit: cfg.historyLimit });
 
-  // 首次启动（无任何历史消息）插入欢迎消息——沿用旧版 filesync 的假消息
+  // 启动时若没有历史消息，插入默认欢迎消息。
   try {
     const exist = await engine.listMessages(1);
     if (exist.length === 0) {
@@ -225,7 +225,7 @@ export async function run(opts: RunOptions = {}): Promise<RunResult> {
         kind: "text",
         sender: { deviceId: "__system__", deviceName: "Rose Die", color: "#047878", platform: "other" },
         ts: Date.now(),
-        text: "是信息，好耶！<copyright by NoRain>",
+        text: "今宵别梦寒",
       });
     }
   } catch (e) {
