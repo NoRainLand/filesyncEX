@@ -3,7 +3,7 @@
 .del-bubble.text-actions { display: flex; padding: 5px; --bubble-bg: var(--surface); height: 56px; }
 .text-actions button {
   flex: 1; display: flex; align-items: center; justify-content: center; gap: 7px;
-  color: var(--primary-text); background: transparent; border: 0; border-radius: 8px;
+  color: var(--primary-text); background: transparent; border: 0; border-radius: var(--button-radius);
   font: 600 15px var(--mono); cursor: pointer;
 }
 .text-actions button:active { background: var(--surface-2); }
@@ -13,7 +13,7 @@
 .text-actions button + button::before { content: ""; position: absolute; left: 0; height: 20px; border-left: 1px solid var(--line); }
 .del-bubble .db-text { font-size: 13px; color: var(--ink); text-align: center; margin-bottom: 10px; }
 .del-bubble .db-ops { display: flex; gap: 8px; }
-.del-bubble .db-ops .btn { flex: 1; padding: 8px 0; font-size: 13px; border-radius: 8px; justify-content: center; }
+.del-bubble .db-ops .btn { flex: 1; padding: 8px 0; font-size: 13px; justify-content: center; }
 .del-bubble .db-ops .btn.cancel { background: var(--surface-2); color: var(--ink); border: 1px solid var(--line); }
 .del-bubble .db-ops .btn.del { background: var(--pink); color: #fff; }
 /* 气泡箭头：::after 描边三角（大 1px，--line 色）+ ::before 填充三角（--bg 色）盖住中间留出描边 */

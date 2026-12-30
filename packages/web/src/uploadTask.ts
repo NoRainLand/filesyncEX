@@ -5,6 +5,7 @@ import { extractVideoCover } from "./videoCover.js";
 /** 首次发送与手动重试共用进度、封面和占位消息 ID。 */
 export async function runUpload(rec: UploadRec, file: File, refresh: () => void, signal: AbortSignal, save: () => void) {
   rec.verifyPct = undefined;
+  rec.sent = undefined;
   rec.phase = "preparing";
   refresh();
   if (rec.kind === "video" && !rec.coverKey) rec.coverKey = await extractVideoCover(file, signal);
@@ -13,6 +14,7 @@ export async function runUpload(rec: UploadRec, file: File, refresh: () => void,
     if (signal.aborted || rec.realId) return;
     const pct = total ? Math.min(100, Math.floor(sent * 100 / total)) : 0;
     if (rec.pct === pct) return;
+    rec.sent = sent;
     rec.pct = pct;
     if (rec.pct > 0) rec.phase = undefined;
     refresh();

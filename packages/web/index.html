@@ -38,6 +38,7 @@
         --bubble: #f0f6f6;
         --shadow: 0 2px 10px rgba(4, 120, 120, 0.18);
         --radius: 10px;
+        --button-radius: 6px;
         --frost-bg: rgba(255, 255, 255, 0.8);
         --frost-line: rgba(255, 255, 255, 0.5);
         --code-font: "JetBrains Mono NL Medium", var(--mono);
@@ -105,7 +106,7 @@
       .manual-copy { width: min(80vw, 440px); background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 14px; }
       .manual-copy::backdrop { background: var(--frost-bg); backdrop-filter: blur(5px); }
       .manual-copy textarea { display: block; width: 100%; box-sizing: border-box; height: 28vh; margin: 14px 0; padding: 10px; font-size: 16px; }
-      .manual-copy button { float: right; background: var(--primary); color: white; padding: 10px 20px; border: 0; border-radius: 8px; }
+      .manual-copy button { float: right; background: var(--primary); color: white; padding: 10px 20px; border: 0; border-radius: var(--button-radius); }
     </style>
   </head>
   <body>

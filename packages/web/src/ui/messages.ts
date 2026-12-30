@@ -17,6 +17,7 @@ export interface UploadRec {
   key: string;
   name: string;
   pct: number;
+  sent?: number;
   verifyPct?: number;
   size: number;
   kind: string;
@@ -141,7 +142,7 @@ export function renderMessages(app: AppCtx): unknown {
         app.playingId === m.id, app.delivery.get(m.id), app.expanded.has(m.id), cover,
         app.readyThumbs.has(cover ?? m.file?.url ?? "")];
       // 上传记录原地更新，只重绘自身状态或可见进度发生变化的任务。
-      if (task) dependencies.push(task, task.phase, task.pct, task.verifyPct, task.paused, task.fail, !!task.file, task.settling);
+      if (task) dependencies.push(task, task.phase, task.pct, task.sent, task.verifyPct, task.paused, task.fail, !!task.file, task.settling);
       return html`<div class="timeline-row" data-row=${m.id}>${separator ? html`<div class="day">${day}</div>` : nothing}
         ${guard(dependencies, () => renderMsg(app, m, task))}</div>`;
     });
@@ -176,99 +177,65 @@ export function openTextLink(app: AppCtx, e: MouseEvent, url: string): void {
     window.open(url, "_blank", "noopener");
   }
 
+function uploadStatus(rec: UploadRec): string {
+  if (rec.fail) return rec.file ? "resume_click" : "upload_failed_ph";
+  if (rec.paused) return rec.file ? "paused" : "reselect";
+  if (rec.settling || rec.phase === "saved") return "ph_saved";
+  switch (rec.phase) {
+    case "queued": return "queued";
+    case "preparing": return rec.verifyPct === undefined ? "ph_hashing" : "verifying";
+    case "finishing": return "ph_finishing";
+    default: return "ph_uploading";
+  }
+}
+
+function renderUpload(app: AppCtx, m: MsgDataT, rec: UploadRec) {
+  const finishing = rec.settling || rec.phase === "finishing" || rec.phase === "saved";
+  const verifying = rec.phase === "preparing" && rec.verifyPct !== undefined;
+  const progress = verifying ? rec.verifyPct : rec.pct;
+  const pct = finishing ? 100 : Math.max(0, Math.min(100, progress ?? 0));
+  const status = app.t(uploadStatus(rec));
+  const retryable = rec.fail && rec.file;
+  const icon = rec.kind === "image" ? I_IMG : rec.kind === "video" ? I_PLAY : I_FILE;
+  const size = fmtSize(rec.size);
+  const detail = !verifying && !finishing && !rec.paused && !rec.fail && rec.sent !== undefined
+    ? fmtSize(rec.sent) + " / " + size
+    : size + " · " + status;
+  return html`<div class="msg">
+    <div class="avatar">${(m.sender.deviceName[0] ?? "?").toUpperCase()}</div>
+    <div class="body">
+      <div class="head"><span class="who">${m.sender.deviceName}</span><time>${fmtTime(m.ts)}</time></div>
+      <div class="card upload-ph ${rec.kind} ${retryable ? "retry" : ""}"
+        @click=${retryable ? () => app.retryUpload(rec) : undefined}>
+        <div class="upload-fill" style="transform: scaleX(${pct / 100})" role="progressbar"
+          aria-label=${rec.name} aria-valuenow=${pct} aria-valuetext=${status + " " + pct + "%"}></div>
+        <div class="file task-line">
+          <span class="ic">${icon}</span>
+          <div class="meta">
+            ${fileLabel(rec.name)}
+            <div class="sub">${detail}</div>
+          </div>
+          <strong class="upload-pct">${pct}%</strong>
+        </div>
+        <div class="ops ph-ops" @click=${(e: Event) => {
+          // 失败卡片可点击重试，按钮操作只触发一次。
+          if (e.target instanceof Element && e.target.closest("button")) e.stopPropagation();
+        }}>
+          ${finishing ? nothing : html`
+            ${rec.paused || rec.fail
+              ? html`<button class="btn task-resume" @click=${() => app.retryUpload(rec)}>${app.t(rec.file ? "resume" : "reselect")}</button>`
+              : html`<button class="btn task-pause" @click=${() => app.pauseUpload(rec)}>${app.t("pause")}</button>`}
+            <button class="btn task-cancel" @click=${() => app.cancelUpload(rec)}>${app.t("cancel")}</button>`}
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
 function renderMsg(app: AppCtx, m: MsgDataT, rec?: UploadRec): unknown {
+    if (rec) return renderUpload(app, m, rec);
     const f = m.file;
     const mobile = window.innerWidth <= 640;
-    // 上传占位卡：结构与真实消息完全一致（对应类型主体 + mm 信息行 + ops 操作行），主体叠磨砂层 + 中心圆形进度环
-    if (m.id.startsWith("upload-")) {
-      // 真实消息已到、但缩略图还没解码出来（settling）→ 继续走占位卡外观，盖住那一帧空白
-      const settling = !!rec?.settling;
-      const progress = rec?.phase === "preparing" ? rec.verifyPct : rec?.pct;
-      const pct = settling ? 100 : Math.max(0, Math.min(100, progress ?? 0));
-      const failed = !settling && !!rec?.fail;
-      const retryable = failed && !!rec?.file;
-      // 按文件类型决定占位卡结构与尺寸（匹配真实消息）：image/video=16:9，audio=播放条，file=图标行
-      const uk = (rec?.kind ?? m.kind) as string;
-      const media = uk === "image" || uk === "video";
-      const R = media ? 30 : uk === "audio" ? 20 : 16;
-      const C = 2 * Math.PI * R;
-      const ringSize = media ? 68 : uk === "audio" ? 48 : 40;
-      // finishing/saved = 分片已全部传完、服务端正在组装校验：进度环不再变化，改为旋转弧 + 明确文案，
-      // 否则用户会盯着 100% 以为卡死（大文件组装在机械盘上要 1~5 秒）。
-      const spinning = !settling && (rec?.phase === "finishing" || rec?.phase === "saved");
-      // 0% / 100% 这两个「纹丝不动」的时刻都要给文字说明；进度动起来时自动隐藏
-      const phPhase = rec?.phase ?? "uploading";
-      const phHintText = rec?.paused ? app.t(rec.file ? "paused" : "reselect")
-        : rec?.phase === "queued" ? app.t("queued")
-        : rec?.phase === "preparing" && rec.verifyPct !== undefined
-        ? app.t("verifying")
-        : settling
-        ? ""
-        : pct === 0
-          ? app.t(phPhase === "preparing" ? "ph_hashing" : "ph_uploading")
-          : phPhase === "finishing"
-            ? app.t("ph_finishing")
-            : phPhase === "saved"
-              ? app.t("ph_saved")
-              : "";
-      // finishing 时不画进度环（dashoffset 恒为 0，看着就是卡住），只留旋转弧
-      const ring = html`<div class="ph-ring ${failed ? "fail" : ""} ${spinning ? "finishing" : ""} ${settling ? "settling" : ""}">
-        <div class="ph-ring-box">
-          ${spinning
-            ? html`<span class="ph-spin"></span>`
-            : html`<svg viewBox="0 0 ${ringSize} ${ringSize}" width="${ringSize}" height="${ringSize}">
-                <circle cx="${ringSize / 2}" cy="${ringSize / 2}" r="${R}" fill="none" stroke="var(--line)" stroke-width="5"/>
-                <circle cx="${ringSize / 2}" cy="${ringSize / 2}" r="${R}" fill="none" stroke="${failed ? "var(--pink)" : "var(--primary)"}" stroke-width="5" stroke-linecap="round"
-                  stroke-dasharray="${C}" stroke-dashoffset="${failed ? 0 : C * (1 - pct / 100)}" transform="rotate(-90 ${ringSize / 2} ${ringSize / 2})"/>
-              </svg>`}
-          ${settling ? "" : html`<span class="ph-pct" style="${spinning ? "font-size:15px" : ""}">${failed ? "!" : pct + "%"}</span>`}
-        </div>
-        ${phHintText ? html`<span class="ph-hint ${spinning ? "finishing" : ""}">${phHintText}</span>` : ""}
-      </div>`;
-      // 磨砂层（盖主体区）——由 CSS .ph-blur 提供
-      const blur = html`<div class="ph-blur"></div>`;
-      // 主体内容（对应真实消息的缩略图 / 播放条 / 图标行骨架）
-      let phBody: unknown;
-      if (media) {
-        phBody = html`<div class="ph-body">${blur}<span class="ph-icon-bg">${uk === "video" ? html`<span class="ph-vplay">▶</span>` : I_IMG}</span>${ring}</div>`;
-      } else if (uk === "audio") {
-        phBody = html`<div class="ph-body audio">${blur}<div class="ph-ap"><span class="ph-play">${I_PLAY}</span><div class="ph-wave">${waveBars()}<i class="fill"></i><i class="ind"></i></div></div>${ring}</div>`;
-      } else {
-        phBody = html`<div class="ph-body file">${blur}<span class="ph-ic">${I_FILE}</span>${ring}</div>`;
-      }
-      // 文件/音频卡没有信息行（卡高必须与真实卡一致），失败提示改为叠在主体底部的一行小字
-      if (failed && !media) {
-        phBody = html`<div class="ph-body ${uk}">${blur}${uk === "audio" ? html`<div class="ph-ap"><span class="ph-play">${I_PLAY}</span><div class="ph-wave">${waveBars()}<i class="fill"></i><i class="ind"></i></div></div>` : html`<span class="ph-ic">${I_FILE}</span>`}${ring}<span class="ph-fail">${retryable ? app.t("resume_click") : app.t("upload_failed_ph")}</span></div>`;
-      }
-      // 信息行（同真实消息 .mm：文件名 + 大小；失败的大文件提示可点击续传）
-      const mm = html`<div class="ph-mm">
-        ${failed ? html`<span class="name ${retryable ? "retry" : ""}">${app.t(retryable ? "resume_click" : "upload_failed_ph")}</span>`
-          : fileLabel(f?.name, app.t("upload_ph"))}
-        <span class="size">${f ? fmtSize(f.size) : ""}</span>
-      </div>`;
-      return html`<div class="msg">
-        <div class="avatar">${(m.sender.deviceName[0] ?? "?").toUpperCase()}</div>
-        <div class="body">
-          <div class="head"><span class="who">${m.sender.deviceName}</span><time>${fmtTime(m.ts)}</time></div>
-          <div class="task-line">${rec?.name}</div>
-          <div class="card upload-ph ${uk} ${retryable ? "retry" : ""} ${settling ? "settling" : ""}" @click=${retryable ? () => { void app.retryUpload(rec!); } : undefined}>
-            ${settling ? html`<div class="ph-cover"></div>` : ""}
-            ${phBody}
-            ${media ? mm : ""}
-            <div class="ops ph-ops" @click=${(e: Event) => {
-              // 保留失败卡片空白处点击重试，按钮操作只触发一次。
-              if (e.target instanceof Element && e.target.closest("button")) e.stopPropagation();
-            }}>
-              ${rec && !spinning && !settling ? html`
-                ${rec.paused || failed
-                  ? html`<button class="btn task-resume" @click=${() => app.retryUpload(rec)}>${app.t(rec.file ? "resume" : "reselect")}</button>`
-                  : html`<button class="btn task-pause" @click=${() => app.pauseUpload(rec)}>${app.t("pause")}</button>`}
-                <button class="btn task-cancel" @click=${() => app.cancelUpload(rec)}>${app.t("cancel")}</button>` : nothing}
-            </div>
-          </div>
-        </div>
-      </div>`;
-    }
     const delivery = app.delivery.get(m.id);
     const delBtn = delivery ? nothing : html`<button class="del-corner" title=${app.t("delete")} @click=${() => { if (app.debounceKey("del-" + m.id, 500)) app.deleteMsg(m.id); }}>${I_TRASH}</button>`;
     const copyBtn = html`<button class="btn" @click=${() => { if (app.debounceKey("copy-" + m.id, 800)) app.copyText(m.text ?? ""); }}>${I_COPY}${app.t("copy")}</button>`;

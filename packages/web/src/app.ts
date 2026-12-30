@@ -632,6 +632,7 @@ export class FilesyncApp extends LitElement {
       return;
     }
     rec.pct = 0;
+    rec.sent = undefined;
     this.queue.schedule(rec);
     this.requestUpdate();
   }
