@@ -25,8 +25,8 @@ import { renderCode } from "./ui/highlight.js";
 import { I_QR, I_SUN, I_MOON, I_PLUS, I_SEND, I_FILE, I_IMG, I_UP } from "./ui/icons.js";
 import { renderMessages, renderNotice, renderLangBar, ctx, type UploadRec } from "./ui/messages.js";
 
-
-/* ================= 主组件 ================= */
+const toastIcons = { success: "✓", error: "×", warning: "!", download: "↓", info: "i" };
+type ToastKind = keyof typeof toastIcons;
 
 
 export class FilesyncApp extends LitElement {
@@ -56,10 +56,16 @@ export class FilesyncApp extends LitElement {
       if (added) this.timeline.observe(node);
       else this.timeline.unobserve(node);
     }
-    const bubble = node.matches(".bubble") ? node : node.querySelector(".bubble");
-    if (!bubble) return;
-    if (added) this.bubbleObserver.observe(bubble);
-    else this.bubbleObserver.unobserve(bubble);
+    const selector = ".bubble, .file .name, .card.code pre";
+    const content = node.matches(".bubble, .name, pre") ? node : node.querySelector(selector);
+    if (!content) return;
+    if (added) this.contentObserver.observe(content);
+    else this.contentObserver.unobserve(content);
+    // 异步高亮和字体加载也可能改变代码尺寸，外框大小此时可能保持不变。
+    if (content instanceof HTMLPreElement && content.firstElementChild) {
+      if (added) this.contentObserver.observe(content.firstElementChild);
+      else this.contentObserver.unobserve(content.firstElementChild);
+    }
   }
   private watchRows(): void {
     const list = this.shadowRoot?.querySelector(".list");
@@ -68,8 +74,20 @@ export class FilesyncApp extends LitElement {
     this.rowObserver.observe(list, { childList: true, subtree: true });
   }
   expanded = new Set<string>();
-  private bubbleObserver = new ResizeObserver(entries => {
+  private contentObserver = new ResizeObserver(entries => {
     for (const { target } of entries) {
+      const pre = target.closest("pre");
+      if (pre) {
+        pre.classList.toggle("fade-right", pre.scrollWidth > pre.clientWidth);
+        pre.classList.toggle("fade-bottom", pre.scrollHeight > pre.clientHeight);
+        continue;
+      }
+      if (target.classList.contains("name")) {
+        // 两行放得下时让扩展名紧跟正文，超长时才单独为后缀留位置。
+        target.classList.remove("clipped");
+        if (target.scrollHeight > target.clientHeight + 1) target.classList.add("clipped");
+        continue;
+      }
       const button = target.nextElementSibling as HTMLButtonElement | null;
       if (button) button.hidden = !target.classList.contains("expanded") && target.scrollHeight <= target.clientHeight + 1;
     }
@@ -122,10 +140,10 @@ export class FilesyncApp extends LitElement {
   qrDataUrl = "";
   theme: "light" | "dark" = "light";
   /** 提示弹窗池：可同时存在多个 toast，各自独立淡入/停留/上移淡出/移除（垂直堆叠） */
-  toasts: { id: number; text: string; leaving: boolean; show: boolean }[] = [];
+  toasts: { id: number; text: string; kind: ToastKind; leaving: boolean; show: boolean }[] = [];
   private toastSeq = 0;
   delBubble: Menu | null = null;
-  private press?: { pointer: number; x: number; y: number; timer: number };
+  private press?: { pointer: number; x: number; y: number; timer?: number };
   private suppressPressClick = false;
   /** 自定义语言下拉是否展开 */
   langOpen = false;
@@ -198,9 +216,9 @@ export class FilesyncApp extends LitElement {
         this.refreshHealth();
         this.connState = "connected";
         this.notices = this.notices.filter((n) => n.level !== "shutdown" && n.level !== "maintenance" && n.level !== "disconnected" && n.level !== "reconnecting");
-        if (wasReconnecting) this.flash(this.t("reconnect_success"));
+        if (wasReconnecting) this.flash(this.t("reconnect_success"), "success");
       },
-      onExpired: count => this.flash(this.t("send_expired", { n: String(count) })),
+      onExpired: count => this.flash(this.t("send_expired", { n: String(count) }), "warning"),
       onClose: () => { this.connState = "disconnected"; },
       onRetry: (remaining) => {
         this.dismissNoticeLevel("reconnecting");
@@ -312,7 +330,7 @@ export class FilesyncApp extends LitElement {
     window.removeEventListener("paste", this.onPaste);
     document.removeEventListener("pointerdown", this.onPointerDown, true);
     document.removeEventListener("focusin", this.onFocusIn, true);
-    this.bubbleObserver.disconnect();
+    this.contentObserver.disconnect();
     this.rowObserver.disconnect();
     this.timeline.dispose();
     window.removeEventListener("online", this.online);
@@ -410,16 +428,20 @@ export class FilesyncApp extends LitElement {
     this.codeText = "";
     this.codeMode = false; // 发送后自动退出代码模式，变回普通输入
   }
-  private deleteMsg(id: string): void { this.ws?.send({ type: "del", id }); this.flash(this.t("msg_deleted")); }
+  private deleteMsg(id: string): void { this.ws?.send({ type: "del", id }); this.flash(this.t("msg_deleted"), "success"); }
 
   private startPress(event: PointerEvent): void {
     this.cancelPress();
     if (!event.isPrimary || event.button !== 0) return;
     this.suppressPressClick = false;
-    if (window.innerWidth > 640 || this.sheet || this.preview || this.delBubble) return;
+    if (window.innerWidth > 640 || this.sheet || this.preview) return;
     const target = event.composedPath()[0];
     if (!(target instanceof Element)) return;
     const row = target.closest<HTMLElement>(".msg[data-id]");
+    if (this.delBubble) {
+      if (row && this.delBubble.menu) this.press = { pointer: event.pointerId, x: event.clientX, y: event.clientY };
+      return;
+    }
     if (target.closest(".retry-send, .expand")) return;
     if (!row || row.getRootNode() !== this.shadowRoot) return;
     const id = row.dataset.id;
@@ -438,7 +460,12 @@ export class FilesyncApp extends LitElement {
   private onPressMove = (event: PointerEvent): void => {
     const press = this.press;
     if (!press || event.pointerId !== press.pointer) return;
-    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) >= 5) this.cancelPress();
+    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) < 5) return;
+    this.cancelPress();
+    if (this.delBubble?.menu) {
+      this.suppressPressClick = true;
+      this.closeDelBubble();
+    }
   };
 
   private cancelPress = (): void => {
@@ -458,7 +485,7 @@ export class FilesyncApp extends LitElement {
   };
 
   private openDelBubble(message: MsgDataT, row: HTMLElement, menu: boolean, link: string | undefined, x: number, y: number): void {
-    const rect = (row.querySelector(".card") ?? row).getBoundingClientRect();
+    const rect = row.getBoundingClientRect();
     this.delBubble = positionMenu(message, rect, menu, link, x, y, this.playingId === message.id);
   }
 
@@ -480,7 +507,7 @@ export class FilesyncApp extends LitElement {
       case "copy_link": if (menu.link) this.copyText(menu.link); break;
       case "open_link": if (menu.link) window.open(menu.link, "_blank", "noopener"); break;
       case "copy_image":
-        void copyImage(message.file!.url!).then(ok => this.flash(this.t(ok ? "image_copied" : "image_fallback")));
+        void copyImage(message.file!.url!).then(ok => this.flash(this.t(ok ? "image_copied" : "image_fallback"), ok ? "success" : "warning"));
         break;
       case "play": case "stop_audio": this.toggleAudio(message); break;
       case "preview": case "view": this.openPreview(message.kind, message); break;
@@ -495,7 +522,7 @@ export class FilesyncApp extends LitElement {
   private player?: import("./controllers/audio.js").AudioController;
   private async audio() {
     const { AudioController } = await import("./controllers/audio.js");
-    return this.player ??= new AudioController(this, () => this.flash(this.t("audio_failed")));
+    return this.player ??= new AudioController(this, () => this.flash(this.t("audio_failed"), "error"));
   }
   private toggleAudio(message: MsgDataT): void {
     void this.audio().then(player => player.toggleAudio(message));
@@ -511,12 +538,12 @@ export class FilesyncApp extends LitElement {
     const n = this.nick.trim();
     if (!n) return;
     if (!FilesyncApp.NICK_RE.test(n)) {
-      this.flash(this.t("nick_invalid"));
+      this.flash(this.t("nick_invalid"), "warning");
       return;
     }
     this.ws?.send({ type: "rename", name: n });
     if (this.self) { const d = { ...this.self, deviceName: n }; this.self = d; saveDevice(d); }
-    this.flash(this.t("nick_saved"));
+    this.flash(this.t("nick_saved"), "success");
     // 注意：这里**不再关闭设置面板** —— 用户回车改名后应留在设置界面（此前 sheet=null 导致回车即关闭）
   }
   private toggleTheme(): void {
@@ -532,7 +559,7 @@ export class FilesyncApp extends LitElement {
     const address = this.httpUrl;
     void import("qrcode").then(({ default: QRCode }) => QRCode.toDataURL(address, { width: 180, margin: 1, color: { dark: "#1a1a1a", light: "#ffffff" } }))
       .then(url => { if (address === this.httpUrl) this.qrDataUrl = url; })
-      .catch(() => { if (address === this.httpUrl && this.sheet === "qr") this.flash(this.t("qr_failed")); });
+      .catch(() => { if (address === this.httpUrl && this.sheet === "qr") this.flash(this.t("qr_failed"), "error"); });
   }
 
   /* ---------- 上传 ---------- */
@@ -540,7 +567,7 @@ export class FilesyncApp extends LitElement {
   private queue = new UploadQueue((rec, signal) => this.executeUpload(rec, signal));
   private online = (): void => {
     if (!this.ws?.connected) this.ws?.forceReconnect();
-    else for (const rec of this.uploads) if (rec.fail && !rec.paused) this.retryUpload(rec);
+    else for (const rec of this.uploads) if (rec.fail && rec.file && !rec.paused) this.retryUpload(rec);
   };
 
   private addTasks(tasks: UploadRec[]): void {
@@ -587,13 +614,20 @@ export class FilesyncApp extends LitElement {
       if (signal.aborted || rec.realId || !this.uploads.includes(rec)) return;
       if (error instanceof Error && error.message.startsWith("文件过大")) {
         this.cancelUpload(rec);
-        this.flash(error.message);
+        this.flash(error.message, "error");
         return;
       }
       rec.fail = true;
       rec.phase = undefined;
       this.requestUpdate();
-      this.flash(this.t("upload_interrupted", { name: rec.name }));
+      if (error instanceof DOMException && ["NotReadableError", "NotFoundError", "SecurityError", "NotAllowedError"].includes(error.name)) {
+        rec.modified = rec.file.lastModified;
+        rec.file = undefined;
+        this.flash(this.t("upload_unreadable", { name: rec.name }), "error");
+        return;
+      }
+      const reason = error instanceof Error ? error.message : "";
+      this.flash(this.t("upload_interrupted", { name: rec.name, reason }), "error");
     }
   }
 
@@ -621,8 +655,14 @@ export class FilesyncApp extends LitElement {
       picker.onchange = () => {
         const file = picker.files?.[0];
         if (!file || !this.uploads.includes(rec)) return;
+        if (rec.fail && file.name === rec.name && (file.size !== rec.size || file.lastModified !== rec.modified)) {
+          // 读取失败后重新选中的文件已变化，按新文件上传，避免沿用旧分片。
+          this.cancelUpload(rec);
+          this.handleFiles([file]);
+          return;
+        }
         if (file.name !== rec.name || file.size !== rec.size || file.lastModified !== rec.modified) {
-          this.flash(this.t("wrong_file"));
+          this.flash(this.t("wrong_file"), "warning");
           return;
         }
         rec.file = file;
@@ -645,7 +685,7 @@ export class FilesyncApp extends LitElement {
 
     const files = pastedFiles(data);
     if (!files.length) {
-      if (data.types.includes("Files")) this.flash(this.t("empty_paste"));
+      if (data.types.includes("Files")) this.flash(this.t("empty_paste"), "warning");
       return;
     }
     event.preventDefault();
@@ -663,7 +703,20 @@ export class FilesyncApp extends LitElement {
     try {
       const file = await droppedImage(data);
       if (file) this.handleFiles([file]);
-    } catch { this.flash(this.t("upload_fail", { name: this.t("ft_image") })); }
+    } catch { this.flash(this.t("upload_fail", { name: this.t("ft_image") }), "error"); }
+  }
+
+  private uploadHeights = new Map<string, number>();
+
+  private animateCompletedUploads(): void {
+    for (const [id, height] of this.uploadHeights) {
+      const card = this.shadowRoot?.querySelector<HTMLElement>(`[data-row="${CSS.escape(id)}"] .card`);
+      if (!card) continue;
+      card.animate([{ height: height + "px" }, { height: card.clientHeight + "px" }], { duration: 220, easing: "ease-out" });
+      card.classList.add("upload-complete");
+      window.setTimeout(() => card.classList.remove("upload-complete"), 300);
+    }
+    this.uploadHeights.clear();
   }
 
   /**
@@ -686,6 +739,10 @@ export class FilesyncApp extends LitElement {
       // 不能把换 id 留到定时器里做：占位卡可能先被收尾（记录被移除），那时再找就找不到了，
       // 消息会永远带着 `upload-` 前缀的 id，渲染时又被当成占位卡 —— 表现为「消息卡在 0% / 占位」。
       const placeholderKey = this.msgs.some((m) => m.id === rec.key) ? rec.key : null;
+      if (placeholderKey && !rec.settling && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        const card = this.shadowRoot?.querySelector<HTMLElement>(`[data-row="${CSS.escape(placeholderKey)}"] .upload-ph`);
+        if (card) this.uploadHeights.set(msg.id, card.clientHeight);
+      }
       if (placeholderKey) this.msgs = this.msgs.map((m) => (m.id === placeholderKey ? { ...msg, ts: m.ts, sender: m.sender } : m));
       else if (!this.msgs.some((m) => m.id === msg.id)) this.msgs = [...this.msgs, msg];
       // 先记下身份再改 key：两条到达路径都靠 realId 认领，不能出现「key 已改但 realId 还没记」的窗口
@@ -825,6 +882,7 @@ export class FilesyncApp extends LitElement {
   }
   protected updated(changedProperties: Map<PropertyKey, unknown>): void {
     super.updated(changedProperties);
+    if (changedProperties.has("msgs")) this.animateCompletedUploads();
     this.timeline.bind(this.shadowRoot!);
     this.timeline.restore();
     if (changedProperties.has("sheet") || changedProperties.has("preview")) {
@@ -847,17 +905,16 @@ export class FilesyncApp extends LitElement {
     }
     this.gestures.bind();
   }
-  private previewAction(): void {
+  private previewAction(button: HTMLElement): void {
     const p = this.preview;
     if (!p) return;
     if (p.kind === "code") {
-      const t = p.msg.code?.content ?? "";
-      void this.copyToClipboard(t).then((ok) => this.flash(ok ? this.t("code_copied") : this.t("copy_failed")));
+      this.copyCode(p.msg, button);
     } else {
-      this.download(p.msg);
+      this.download(p.msg, button);
     }
   }
-  private download(msg: MsgDataT): void {
+  private download(msg: MsgDataT, button?: HTMLElement): void {
       // 真正下载：临时 <a download> 触发浏览器下载（与消息列表下载按钮一致）
       const f = msg.file;
       if (f?.url) {
@@ -867,9 +924,9 @@ export class FilesyncApp extends LitElement {
         document.body.appendChild(a);
         a.click();
         a.remove();
-        this.flash(this.t("download_started"));
+        this.downloadRequested(button);
       } else {
-        this.flash(this.t("no_download"));
+        this.flash(this.t("no_download"), "error");
       }
   }
   /** 按钮防抖（leading）：首次点击立即执行，wait 毫秒内重复点击直接忽略（防连点重复触发） */
@@ -886,10 +943,10 @@ export class FilesyncApp extends LitElement {
   }
   /** 点击文档其它区域时关闭语言下拉 */
   private onDocClick = (): void => { if (this.langOpen) this.langOpen = false; };
-  /** 提示弹窗池：每次追加一个独立 toast；淡入 → 停留 → 上移固定距离同时淡出 → 移除；多个垂直堆叠 */
-  private flash(t: string): void {
+  private flash(t: string, kind: ToastKind = "info"): void {
+    if (this.toasts.some(toast => toast.text === t && !toast.leaving)) return;
     const id = ++this.toastSeq;
-    this.toasts = [...this.toasts, { id, text: t, leaving: false, show: false }];
+    this.toasts = [...this.toasts.filter(toast => toast.text !== t).slice(-2), { id, kind, text: t, leaving: false, show: false }];
     // 下一帧加 show → CSS transition 淡入（若首次渲染即 show 会没有淡入效果）
     requestAnimationFrame(() => {
       this.toasts = this.toasts.map((x) => (x.id === id ? { ...x, show: true } : x));
@@ -946,11 +1003,30 @@ export class FilesyncApp extends LitElement {
   private dismissNoticeLevel(level: string): void {
     this.notices = this.notices.filter((n) => n.level !== level);
   }
-  private copyText(t: string): void {
-    void this.copyToClipboard(t).then((ok) => this.flash(ok ? this.t("copied") : this.t("copy_failed")));
+
+
+  private feedbackTimers = new WeakMap<HTMLElement, number>();
+  private showFeedback(button?: HTMLElement): void {
+    if (!button?.isConnected) return;
+    clearTimeout(this.feedbackTimers.get(button));
+    button.classList.add("confirmed");
+    this.feedbackTimers.set(button, window.setTimeout(() => {
+      button.classList.remove("confirmed");
+      this.feedbackTimers.delete(button);
+    }, 1500));
   }
-  private copyCode(m: MsgDataT): void {
-    void this.copyToClipboard(m.code?.content ?? "").then((ok) => this.flash(ok ? this.t("code_copied") : this.t("copy_failed")));
+  downloadRequested(button?: HTMLElement): void {
+    this.showFeedback(button);
+    this.flash(this.t("download_started"), "download");
+  }
+  copyText(text: string, button?: HTMLElement, success = "copied"): void {
+    void this.copyToClipboard(text).then(ok => {
+      if (ok) this.showFeedback(button);
+      this.flash(this.t(ok ? success : "copy_failed"), ok ? "success" : "error");
+    });
+  }
+  private copyCode(m: MsgDataT, button?: HTMLElement): void {
+    this.copyText(m.code?.content ?? "", button, "code_copied");
   }
   private copyToClipboard(text: string): Promise<boolean> {
     return copyToClipboard(text, this.t("copy_failed"), this.t("close"));
@@ -999,7 +1075,7 @@ export class FilesyncApp extends LitElement {
         }} />
       </section>
 
-      <main class="list">
+      <main class="list" @scroll=${() => { if (this.delBubble?.menu) this.closeDelBubble(); }}>
         <div class="pull-clip"><div class="list-content">${renderMessages(ctx(this))}</div></div>
       </main>
 
@@ -1024,7 +1100,10 @@ export class FilesyncApp extends LitElement {
       ${renderNotice(ctx(this))}
       ${this.codeMode && window.innerWidth <= 640 ? html`<div class="code-mask" @wheel=${(e: WheelEvent) => { e.preventDefault(); e.stopPropagation(); }} @click=${() => { if (this.debounceKey("code-mask", 300)) this.codeMode = false; }}></div>` : nothing}
       ${renderMenu(this.delBubble, key => this.t(key), action => this.menuAction(action))}
-      ${this.toasts.length ? html`<div class="toasts">${this.toasts.map((to) => html`<div class="toast ${to.leaving ? "leaving" : to.show ? "show" : ""}">${to.text}</div>`)}</div>` : nothing}
+      <div class="toasts" role="status">${this.toasts.map(to => html`
+        <div class="toast ${to.kind} ${to.leaving ? "leaving" : to.show ? "show" : ""}">
+          <span class="toast-icon" aria-hidden="true">${toastIcons[to.kind]}</span><span>${to.text}</span>
+        </div>`)}</div>
     `;
   }
 
@@ -1064,9 +1143,12 @@ export class FilesyncApp extends LitElement {
     if (pv.kind === "image") body = html`<img class="ph" src="${f?.url ?? ""}" alt="" @mousedown=${(e: MouseEvent) => this.gestures.startDrag(e)} />`;
     else if (pv.kind === "video") body = html`<video class="ph" src="${f?.url ?? ""}" controls playsinline webkit-playsinline></video>`;
     else if (pv.kind === "audio") body = html`<audio class="ph" src="${f?.url ?? ""}" controls style="width:80%"></audio>`;
-    else if (pv.kind === "code") body = html`<div class="codeview" tabindex="0">${renderCode(pv.msg.code?.content ?? "", pv.msg.code?.lang ?? "ts")}</div>`;
+    else if (pv.kind === "code") body = html`<div class="codeview" tabindex="0"><span class="code-content">${renderCode(pv.msg.code?.content ?? "", pv.msg.code?.lang ?? "ts")}</span></div>`;
     const title = pv.kind === "image" ? this.t("pv_image") : pv.kind === "video" ? this.t("pv_video") : pv.kind === "audio" ? this.t("pv_audio") : this.t("pv_code");
-    const footBtn = pv.kind === "code" ? html`<button class="btn" @click=${() => { if (this.debounceKey("pv-action", 600)) this.previewAction(); }}>${this.t("copy")}</button>` : html`<button class="btn" @click=${() => { if (this.debounceKey("pv-action", 600)) this.previewAction(); }}>${this.t("download")}</button>`;
+    const footBtn = html`<button class="btn feedback" @click=${(e: MouseEvent) => {
+      if (this.debounceKey("pv-action", 600)) this.previewAction(e.currentTarget as HTMLElement);
+    }}><span>${this.t(pv.kind === "code" ? "copy" : "download")}</span>
+      <span class="done">✓ ${this.t(pv.kind === "code" ? "copied" : "requested")}</span></button>`;
     return html`<div class="viewer open" role="dialog" aria-modal="true" aria-label=${title}>
       <div class="vtop">
         <span class="vt">${title}</span>

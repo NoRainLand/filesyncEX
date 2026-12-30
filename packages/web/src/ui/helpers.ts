@@ -60,9 +60,9 @@ function ellipsizeFileName(name: string, max = fileNameMax()): string {
   return fileNameParts(name, max).join("");
 }
 
-export function fileLabel(name: string | undefined, fallback = "") {
+export function fileLabel(name: string | undefined, fallback = "", multiline = false) {
   if (!name) return html`<span class="name">${fallback}</span>`;
-  const [stem, suffix] = fileNameParts(name, fileNameMax());
+  const [stem, suffix] = fileNameParts(name, multiline ? Infinity : fileNameMax());
   return html`<span class="name" title=${name}><span class="stem">${stem}</span>${suffix}</span>`;
 }
 /* fmtType 已迁移到 i18n.ts */

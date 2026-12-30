@@ -80,8 +80,26 @@ try {
   await page.locator(".list").evaluate(el => { el.scrollTop = el.scrollHeight; });
   await page.locator("[data-id=plain] .bubble").tap();
   assert.equal(await page.evaluate(() => window.copied), undefined);
+  // 长按后直接滑动，或松手后再滑动选中的消息，都应在抬手前退出菜单。
+  const plain = "[data-id=plain] .bubble";
+  for (const releaseFirst of [false, true]) {
+    if (releaseFirst) await hold(plain);
+    const box = await page.locator(plain).boundingBox();
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    await page.locator(".text-actions").waitFor();
+    await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: y + 24 }] });
+    await page.locator(".del-mask, .del-selected, .text-actions").first().waitFor({ state: "detached" });
+    // 停稳再松手，避免惯性滚动吞掉下一次点击。
+    await page.waitForTimeout(150);
+    await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
+  await page.locator(".list").evaluate(el => { el.scrollTop = el.scrollHeight; });
+  assert.ok(await distanceToBottom() <= 1);
   await page.locator(".bubble-link").tap();
   await hold(".bubble-link");
+  assert.equal(await page.locator(".menu-info").innerText(), "example.com");
   if (process.env.FSEX_MENU_PREVIEW) await page.screenshot({ path: process.env.FSEX_MENU_PREVIEW });
   await page.locator(".copy-link").tap();
   assert.equal(await page.evaluate(() => window.copied), "https://example.com/doc");
@@ -128,6 +146,10 @@ try {
   const settings = desktop.locator(".logo");
   await settings.press("Enter");
   assert.ok(await hasFocus(desktop.locator(".panel .ptitle")));
+  for (const copy of await desktop.locator(".settings .address .copy-value").all()) {
+    await desktop.keyboard.press("Tab");
+    assert.ok(await hasFocus(copy));
+  }
   await desktop.keyboard.press("Tab");
   assert.ok(await hasFocus(desktop.locator(".settings .field")));
   await desktop.keyboard.press("Escape");
@@ -139,6 +161,25 @@ try {
   assert.equal(await input.inputValue(), "sync-check");
   await page.locator("footer .sendbtn").tap();
   await desktop.getByText("sync-check", { exact: true }).waitFor();
+  async function checkSide(message, side) {
+    const layout = await message.evaluate(row => {
+      const bounds = row.getBoundingClientRect();
+      const avatar = row.querySelector(".avatar").getBoundingClientRect();
+      const card = row.querySelector(".card").getBoundingClientRect();
+      const name = row.querySelector(".who").getBoundingClientRect();
+      const right = avatar.left >= card.right;
+      const inset = avatar.width + parseFloat(getComputedStyle(row).columnGap);
+      return {
+        side: right ? "right" : "left",
+        atEdge: Math.abs(right ? bounds.right - avatar.right : bounds.left - avatar.left) < 1,
+        aligned: Math.abs(right ? card.right - name.right : card.left - name.left) < 1,
+        fits: card.width <= 640 && card.left >= bounds.left + inset && card.right <= bounds.right - inset,
+      };
+    });
+    assert.deepEqual(layout, { side, atEdge: true, aligned: true, fits: true });
+  }
+  await checkSide(page.locator(".msg").filter({ hasText: "sync-check" }), "right");
+  await checkSide(desktop.locator(".msg").filter({ hasText: "sync-check" }), "left");
   // 在发送的瞬间模拟链路断开，重连后仅补发一次。
   await page.waitForTimeout(700);
   await page.evaluate(() => {
@@ -163,6 +204,7 @@ try {
   });
   await page.locator(".file-input").first().setInputFiles({ name: "three.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(2200000, 7) });
   await page.locator(".upload-ph.retry").waitFor({ timeout: 10000 });
+  await checkSide(page.locator(".msg:has(.upload-ph.retry)"), "right");
   interrupt = false;
   parts.length = 0;
   await page.locator(".upload-ph.retry").tap();
@@ -185,24 +227,38 @@ try {
   await preview.waitFor({ state: "detached" });
   assert.ok(await hasFocus(desktop.locator(".thumb")));
   const thumb = page.locator(".card.img .thumb");
+  await page.bringToFront();
+  await page.locator(".card.img.settling").waitFor({ state: "detached" });
   await thumb.scrollIntoViewIfNeeded();
-  const hit = await thumb.evaluate(el => {
+  await page.waitForFunction(el => {
     const rect = el.getBoundingClientRect();
     const root = el.getRootNode();
     return root.elementFromPoint(rect.left + rect.width / 2, rect.top + 10) === el &&
       root.elementFromPoint(rect.right - 20, rect.bottom - 20) === el;
-  });
-  assert.equal(hit, true);
+  }, await thumb.elementHandle());
   const downloadButton = page.locator(".card.img .ovl a");
   const [imageDownload] = await Promise.all([page.waitForEvent("download"), downloadButton.tap()]);
   assert.equal(imageDownload.suggestedFilename(), "pixel.png");
+  assert.ok(await downloadButton.evaluate(el => el.classList.contains("confirmed")));
   assert.equal(await page.locator(".viewer").count(), 0);
   for (const fraction of [0.1, 0.5, 0.9]) {
     await hold(".card.img .thumb", fraction);
+    assert.equal(await page.locator(".menu-info span").textContent(), "pixel.png");
+    assert.equal(await page.locator(".text-actions .copy-image").count(), 0);
+    assert.equal(await page.locator(".text-actions button").count(), 3);
     await page.locator(".text-actions .remove").tap();
     assert.equal(await page.locator(".viewer").count(), 0);
     await page.locator(".db-ops .cancel").tap();
   }
+  await page.evaluate(() => {
+    navigator.clipboard.write = async ([item]) => {
+      const png = await item.getType("image/png");
+      window.copiedImage = png.size;
+    };
+  });
+  await hold(".card.img .thumb");
+  await page.locator(".text-actions .copy-image").tap();
+  await page.waitForFunction(size => window.copiedImage === size, pixel.length);
   await thumb.tap({ position: { x: 40, y: 20 } });
   await page.locator(".viewer img.ph").evaluate(img => img.decode());
   await page.goBack();
@@ -275,6 +331,13 @@ try {
     await desktop.bringToFront();
   }
   await pasteAndCheckImage(1);
+  await checkSide(desktop.locator(".msg:has(.card.img)").first(), "right");
+  await checkSide(page.locator(".msg:has(.card.img)").nth(1), "left");
+  const desktopSize = desktop.viewportSize();
+  await desktop.setViewportSize({ width: 720, height: desktopSize.height });
+  await checkSide(desktop.locator(".msg:has(.card.img)").first(), "right");
+  await checkSide(desktop.locator(".msg:has(.card.img)").nth(1), "left");
+  await desktop.setViewportSize(desktopSize);
   assert.equal(await composer.inputValue(), "draft");
   const images = (await engine.listMessages()).filter(m => m.kind === "image");
   assert.deepEqual(images.map(m => m.file.name), ["pixel.png", "IMG_COPY_20261703_080509.png"]);
@@ -326,6 +389,7 @@ try {
   await page.locator(".task-cancel").last().tap();
   await page.locator(".task-pause").first().tap();
   await page.locator(".task-resume").first().waitFor();
+  await page.locator(".upload-ph.paused .task-resume").first().waitFor();
   await page.locator(".task-cancel").last().tap();
   block = false;
   for (const route of blocked) await route.abort().catch(() => {});
@@ -358,10 +422,28 @@ try {
   console.log("virtual rows OK");
   await engine.addMessage({ id: "sample-code", ts: Date.now(), sender: device(), kind: "code", code: { lang: "ts", content: "const x = 1;" } });
   await page.locator(".card.code .token.keyword").waitFor();
-  await hold(".card.code pre");
+  const codeCard = page.locator(".card.code");
+  await codeCard.scrollIntoViewIfNeeded();
+  assert.equal(await codeCard.locator(".ops").count(), 0);
+  assert.ok(await codeCard.evaluate(card => {
+    const root = card.getRootNode();
+    return [".lang", ".token.keyword", "pre"].every(selector => {
+      const rect = card.querySelector(selector).getBoundingClientRect();
+      return root.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) === card;
+    });
+  }));
+  await hold(".card.code .lang");
+  assert.equal(await page.locator(".viewer").count(), 0);
+  await page.locator(".text-actions .copy-code").tap();
+  assert.equal(await page.evaluate(() => window.copied), "const x = 1;");
+  await hold(".card.code .token.keyword");
   await page.locator(".text-actions .view").tap();
   await page.locator(".viewer .token.keyword").waitFor();
   await page.locator(".viewer .close").tap();
+  await codeCard.tap({ position: { x: 12, y: 8 } });
+  await page.locator(".viewer .token.keyword").waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator(".viewer").waitFor({ state: "detached" });
   await page.locator("header .iconbtn").first().tap();
   await page.locator(".qrbox img").evaluate(img => img.decode());
   await page.keyboard.press("Escape");
@@ -384,6 +466,39 @@ try {
   assert.equal((await engine.listMessages()).length, 0);
   assert.deepEqual(errors, []);
   console.log("lazy code, QR and offline reset OK");
+  // 主测试服务把直传限制设成了 1 KiB，这里按默认配置测试手机直传。
+  const direct = await startServer({ store: "memory", config: { webDir: fileURLToPath(new URL("../dist/", import.meta.url)) } });
+  try {
+    await page.goto(direct.base);
+    await page.locator(".logo.connected").waitFor();
+    const picker = page.locator(".file-input").first();
+    const url = "**/api/upload/direct?**";
+    const buffer = Buffer.alloc(3 * 1024 * 1024, 65);
+    const activity = { name: "activity.txt", mimeType: "text/plain", buffer };
+    await page.route(url, async route => {
+      await route.fetch(); // 服务端已保存文件，但客户端没有收到响应。
+      await route.abort();
+    }, { times: 1 });
+    const retry = page.waitForResponse(r => r.url().includes("/api/upload/direct?") && r.ok());
+    await picker.setInputFiles(activity);
+    await retry;
+    await page.locator(".upload-ph").waitFor({ state: "detached" });
+    const uploads = async () => (await direct.srv.engine.listMessages()).filter(m => m.file?.name === activity.name);
+    assert.equal((await uploads()).length, 1);
+
+    buffer.fill(66);
+    await page.route(url, route => route.fulfill({ status: 413 }), { times: 1 });
+    const complete = page.waitForResponse(r => r.url().includes("/api/upload/complete/") && r.ok());
+    await picker.setInputFiles(activity);
+    const { msg } = await (await complete).json();
+    const saved = await fetch(new URL(msg.file.url, direct.base));
+    assert.ok(buffer.equals(Buffer.from(await saved.arrayBuffer())));
+    assert.equal((await uploads()).length, 2);
+    assert.deepEqual(errors, []);
+    console.log("mobile direct retry and 413 fallback OK");
+  } finally {
+    await direct.stop();
+  }
   console.log("Mobile and desktop checks passed");
 } finally {
   await browser.close();

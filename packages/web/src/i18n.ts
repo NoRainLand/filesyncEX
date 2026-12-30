@@ -73,7 +73,8 @@ const zh: Dict = {
   qr_failed: () => "二维码生成失败",
   qr_alt: (v) => `若打不开，可改用：${v?.ips}`,
   upload_fail: (v) => `「${v?.name}」上传失败`,
-  upload_interrupted: (v) => `「${v?.name}」上传中断，点击消息可断点续传`,
+  upload_interrupted: (v) => `「${v?.name}」上传中断${v?.reason ? "（" + v.reason + "）" : ""}，点击重试`,
+  upload_unreadable: (v) => `无法读取「${v?.name}」，请将文件保存到本机后重新选择`,
   resume_ok: (v) => `「${v?.name}」续传成功`,
   resume_fail: (v) => `「${v?.name}」续传失败，已取消`,
   code_copied: () => "代码已复制",
@@ -87,7 +88,9 @@ const zh: Dict = {
   older: () => "加载更早的消息",
   copied: () => "已复制",
   copy_failed: () => "复制失败，请手动复制",
-  download_started: () => "已开始下载",
+  download_started: () => "已请求下载",
+  requested: () => "已请求",
+  eta: v => `预计剩余 ${v?.time}`,
   no_download: () => "暂无可下载内容",
   proto_album: () => "（原型）打开相册",
   proto_camera: () => "（原型）打开相机",
@@ -104,7 +107,9 @@ const zh: Dict = {
   notice_warn: () => "服务器警告",
   notice_info: () => "服务器通知",
   /* 消息列表 / 占位 */
-  empty_list: () => "暂无消息 · 拖拽文件或输入文字开始同步",
+  empty_list: () => "暂无消息",
+  empty_desktop: () => "拖入文件、粘贴内容或输入文字开始传输",
+  empty_mobile: () => "轻点 + 选择文件，或输入文字发送",
   upload_ph: () => "上传中…",
   ph_hashing: () => "正在准备上传…",
   ph_uploading: () => "正在上传…",
@@ -222,7 +227,8 @@ const en: Dict = {
   qr_failed: () => "Failed to generate QR code",
   qr_alt: (v) => `If it does not open, try: ${v?.ips}`,
   upload_fail: (v) => `Upload failed: ${v?.name}`,
-  upload_interrupted: (v) => `Upload interrupted: ${v?.name} (tap the message to resume)`,
+  upload_interrupted: (v) => `Upload interrupted: ${v?.name}${v?.reason ? " (" + v.reason + ")" : ""}. Tap to retry.`,
+  upload_unreadable: (v) => `Cannot read ${v?.name}. Save a local copy and select it again.`,
   resume_ok: (v) => `Resumed: ${v?.name}`,
   resume_fail: (v) => `Resume failed: ${v?.name}, cancelled`,
   code_copied: () => "Code copied",
@@ -236,7 +242,9 @@ const en: Dict = {
   older: () => "Earlier messages",
   copied: () => "Copied",
   copy_failed: () => "Copy failed, please copy manually",
-  download_started: () => "Download started",
+  download_started: () => "Download requested",
+  requested: () => "Requested",
+  eta: v => `About ${v?.time} left`,
   no_download: () => "Nothing to download",
   proto_album: () => "(prototype) Open album",
   proto_camera: () => "(prototype) Open camera",
@@ -251,7 +259,9 @@ const en: Dict = {
   notice_error: () => "Server error",
   notice_warn: () => "Server warning",
   notice_info: () => "Server notice",
-  empty_list: () => "No messages · Drag files or type text to start syncing",
+  empty_list: () => "No messages yet",
+  empty_desktop: () => "Drop a file, paste content or type a message to get started.",
+  empty_mobile: () => "Tap + to select a file or type a message.",
   upload_ph: () => "Uploading…",
   ph_hashing: () => "Preparing…",
   ph_uploading: () => "Uploading…",
@@ -325,22 +335,14 @@ function tr(lang: Lang, key: string, vars?: Record<string, string>): string {
   return dict[lang]?.[key]?.(vars) ?? dict.zh[key]?.(vars) ?? key;
 }
 
-/** 日期分组标签（今天/昨天/更早 · 日期；移动端 7 天内带星期） */
-export function dayLabel(lang: Lang, ts: number, mobile: boolean): string {
-  const d = new Date(ts);
-  const now = new Date();
-  const ymd = (x: Date) => `${x.getFullYear()}/${p2(x.getMonth() + 1)}/${p2(x.getDate())}`;
-  const full = ymd(d);
-  const sep = " · ";
-  if (full === ymd(now)) return tr(lang, "today") + sep + full;
-  const y = new Date(now.getTime() - 86400000);
-  if (full === ymd(y)) return tr(lang, "yesterday") + sep + full;
-  if (mobile) {
-    const md = `${p2(d.getMonth() + 1)}/${p2(d.getDate())}`;
-    if (now.getTime() - ts < 7 * 86400000) return `${md} · ${tr(lang, "week", { d: String(d.getDay()) })}`;
-    return md;
-  }
-  return tr(lang, "earlier");
+/** 按本地日历分组，跨夏令时也用前一个自然日。 */
+export function dayLabel(lang: Lang, ts: number): string {
+  const date = new Date(ts);
+  const today = new Date();
+  if (date.toDateString() === today.toDateString()) return tr(lang, "today");
+  today.setDate(today.getDate() - 1);
+  if (date.toDateString() === today.toDateString()) return tr(lang, "yesterday");
+  return `${date.getFullYear()}/${p2(date.getMonth() + 1)}/${p2(date.getDate())}`;
 }
 
 /** 文件类型描述（扩展名/mime → 中英文字段） */

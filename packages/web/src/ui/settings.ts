@@ -1,10 +1,15 @@
 import { html, nothing } from "lit";
 import type { FilesyncApp } from "../app.js";
 import { fmtLimitBytes } from "../api.js";
-import { I_LINK } from "./icons.js";
+import { I_COPY, I_LINK } from "./icons.js";
 
 export function renderSettings(app: FilesyncApp) {
   const wsUrl = app.httpUrl.replace(/^https?:/, location.protocol === "https:" ? "wss:" : "ws:") + "/ws";
+  const copyValue = (value: string, label: string) => html`<button type="button" class="copy-value feedback"
+    aria-label=${app.t("copy") + " " + app.t(label)} ?disabled=${!value}
+    @click=${(e: MouseEvent) => app.copyText(value, e.currentTarget as HTMLElement)}>
+    <span>${I_COPY}</span><span class="done">✓</span>
+  </button>`;
   return html`<div class="settings">
     <!-- 连接 -->
     <p class="st-sec">${app.t("st_conn")}</p>
@@ -12,8 +17,12 @@ export function renderSettings(app: FilesyncApp) {
       <span class="dot ${app.connState}"></span><b>${app.t(app.connState)}</b>
       <span class="muted">${app.t("lan")}</span>
     </div>
-    <p class="muted address"><span>${app.t("http_label")}</span><code>${app.httpUrl}</code></p>
-    <p class="muted address"><span>${app.t("ws_label")}</span><code>${wsUrl}</code></p>
+    <div class="muted address"><span>${app.t("http_label")}</span>
+      <div class="setting-value"><code>${app.httpUrl}</code>${copyValue(app.httpUrl, "http_label")}</div>
+    </div>
+    <div class="muted address"><span>${app.t("ws_label")}</span>
+      <div class="setting-value"><code>${wsUrl}</code>${copyValue(wsUrl, "ws_label")}</div>
+    </div>
     <hr />
     <!-- 昵称 -->
     <p class="st-sec">${app.t("st_nick")}</p>
@@ -32,12 +41,14 @@ export function renderSettings(app: FilesyncApp) {
           if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && !e.repeat && app.debounceKey("rename", 600)) app.rename();
         }} />
     </label>
-    <div class="fp-row"><span class="fp-label">${app.t("device_fp")}</span><code class="fp">${app.self?.deviceId ?? ""}</code></div>
+    <div class="fp-row"><span class="fp-label">${app.t("device_fp")}</span>
+      <div class="setting-value"><code class="fp">${app.self?.deviceId ?? ""}</code>${copyValue(app.self?.deviceId ?? "", "device_fp")}</div>
+    </div>
     ${app.limits ? html`<p class="muted">${app.t("upload_limit", { size: fmtLimitBytes(app.limits.maxFileSize), chunkMin: fmtLimitBytes(app.limits.chunkSizeMin), chunkMax: fmtLimitBytes(app.limits.chunkSizeMax) })}</p>` : nothing}
     <hr />
     <!-- 语言切换 -->
     <p class="st-sec">${app.t("st_lang")}</p>
-    <div class="st-lang">
+    <div class="st-lang" role="radiogroup" aria-label=${app.t("st_lang")}>
       <label class="lang-opt"><input type="radio" name="fsex-lang" .checked=${app.lang === "zh"} @change=${() => app.setLang("zh")} />${app.t("lang_zh")}</label>
       <label class="lang-opt"><input type="radio" name="fsex-lang" .checked=${app.lang === "en"} @change=${() => app.setLang("en")} />${app.t("lang_en")}</label>
     </div>

@@ -18,6 +18,7 @@ export interface UploadRec {
   name: string;
   pct: number;
   sent?: number;
+  speed?: number;
   verifyPct?: number;
   size: number;
   kind: string;
@@ -68,7 +69,6 @@ export interface AppCtx {
   codeLang: string;
   langOpen: boolean;
   notices: { id: number; level: string; message: string }[];
-  toasts: { id: number; text: string; leaving: boolean; show: boolean }[];
   sheet: "attach" | "progress" | "settings" | "qr" | null;
   videoCovers: Map<string, string>;
   /** 服务器下发的上传限制（判定「失败后是否值得断点续传」时用直传阈值） */
@@ -90,8 +90,9 @@ export interface AppCtx {
   captureVideoCover: (m: MsgDataT) => void | Promise<void>;
   toggleAudio: (m: MsgDataT) => void;
   seekAudio: (m: MsgDataT, e: MouseEvent) => void;
-  copyText: (text: string) => void;
-  copyCode: (m: MsgDataT) => void;
+  copyText(text: string, button?: HTMLElement): void;
+  copyCode(m: MsgDataT, button?: HTMLElement): void;
+  downloadRequested(button: HTMLElement): void;
   noticeLevelLabel: (level: string) => string;
   dismissNotice: (id: number) => void;
   confirmNotice: (id: number) => void;
@@ -123,8 +124,14 @@ export function renderNotice(app: AppCtx) {
   }
   /* ---------- 消息渲染（按天分组；桌面端从新到旧，最新在上） ---------- */
 export function renderMessages(app: AppCtx): unknown {
-    if (app.msgs.length === 0) return html`<div class="empty">${app.t("empty_list")}</div>`;
     const mobile = window.innerWidth <= 640;
+    if (!app.msgs.length) return html`<div class="empty">
+      <svg viewBox="0 0 52 40" width="52" height="40" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="2" y="4" width="32" height="23" rx="3"/><path d="M16 27v7M9 34h14M11 13h13l-3-3m3 9H11l3 3"/>
+        <rect x="38" y="12" width="12" height="24" rx="2"/><path d="M43 32h2"/>
+      </svg>
+      <strong>${app.t("empty_list")}</strong>${app.t(mobile ? "empty_mobile" : "empty_desktop")}
+    </div>`;
     const recent = app.msgs.slice(-app.visibleCount);
     const ordered = mobile ? recent : recent.reverse();
     const more = recent.length < app.msgs.length
@@ -133,17 +140,20 @@ export function renderMessages(app: AppCtx): unknown {
     const uploads = new Map<string, UploadRec>();
     for (const rec of app.uploads) uploads.set(rec.key, rec);
     const rows = repeat(ordered.slice(range.start, range.end), m => m.id, (m, i) => {
-      const day = dayLabel(app.lang, m.ts, mobile);
+      const day = dayLabel(app.lang, m.ts);
       const prev = ordered[range.start + i - 1];
-      const separator = !prev || day !== dayLabel(app.lang, prev.ts, mobile);
+      const separator = !prev || day !== dayLabel(app.lang, prev.ts);
+      const grouped = !separator && prev.sender.deviceId === m.sender.deviceId && Math.abs(m.ts - prev.ts) < 60_000;
+      const mine = m.sender.deviceId === app.self?.deviceId;
       const cover = m.file?.cover ?? app.videoCovers.get(m.id);
       const task = m.id.startsWith("upload-") ? uploads.get(m.id) : undefined;
       const dependencies: unknown[] = [m, mobile, app.lang, app.self?.deviceId, app.delBubble?.id === m.id,
         app.playingId === m.id, app.delivery.get(m.id), app.expanded.has(m.id), cover,
         app.readyThumbs.has(cover ?? m.file?.url ?? "")];
       // 上传记录原地更新，只重绘自身状态或可见进度发生变化的任务。
-      if (task) dependencies.push(task, task.phase, task.pct, task.sent, task.verifyPct, task.paused, task.fail, !!task.file, task.settling);
-      return html`<div class="timeline-row" data-row=${m.id}>${separator ? html`<div class="day">${day}</div>` : nothing}
+      if (task) dependencies.push(task, task.phase, task.pct, task.sent, task.speed, task.verifyPct, task.paused, task.fail, !!task.file, task.settling);
+      return html`<div class="timeline-row ${grouped ? "grouped" : ""} ${mine ? "mine" : ""}" data-row=${m.id}>
+        ${separator ? html`<div class="day">${day}</div>` : nothing}
         ${guard(dependencies, () => renderMsg(app, m, task))}</div>`;
     });
     return html`${mobile ? more : nothing}
@@ -201,35 +211,48 @@ function renderUpload(app: AppCtx, m: MsgDataT, rec: UploadRec) {
   const detail = !verifying && !finishing && !rec.paused && !rec.fail && rec.sent !== undefined
     ? fmtSize(rec.sent) + " / " + size
     : size + " · " + status;
+  const sent = rec.sent ?? 0;
+  const speed = !rec.paused && !rec.fail && !finishing && sent > 0 && sent < rec.size ? rec.speed : undefined;
+  const seconds = speed ? Math.ceil((rec.size - sent) / speed) : 0;
   return html`<div class="msg">
     <div class="avatar">${(m.sender.deviceName[0] ?? "?").toUpperCase()}</div>
     <div class="body">
-      <div class="head"><span class="who">${m.sender.deviceName}</span><time>${fmtTime(m.ts)}</time></div>
-      <div class="card upload-ph ${rec.kind} ${retryable ? "retry" : ""}"
+      <div class="head">${messageHeader(app, m)}</div>
+      <div class="card upload-ph ${rec.kind} ${retryable ? "retry" : ""} ${rec.paused ? "paused" : ""} ${rec.fail ? "failed" : ""}"
+        style="--progress: ${pct}%"
         @click=${retryable ? () => app.retryUpload(rec) : undefined}>
         <div class="upload-fill" style="transform: scaleX(${pct / 100})" role="progressbar"
           aria-label=${rec.name} aria-valuenow=${pct} aria-valuetext=${status + " " + pct + "%"}></div>
         <div class="file task-line">
           <span class="ic">${icon}</span>
           <div class="meta">
-            ${fileLabel(rec.name)}
+            ${fileLabel(rec.name, "", true)}
             <div class="sub">${detail}</div>
+            ${speed ? html`<div class="transfer-rate">
+              <span>↑ ${fmtSize(speed)}/s</span>
+              ${seconds >= 3 ? html`<span>${app.t("eta", { time: fmtDur(seconds) })}</span>` : nothing}
+            </div>` : nothing}
           </div>
           <strong class="upload-pct">${pct}%</strong>
         </div>
-        <div class="ops ph-ops" @click=${(e: Event) => {
+        <div class="ops ph-ops ${finishing ? "finishing" : ""}" ?inert=${finishing} @click=${(e: Event) => {
           // 失败卡片可点击重试，按钮操作只触发一次。
           if (e.target instanceof Element && e.target.closest("button")) e.stopPropagation();
         }}>
-          ${finishing ? nothing : html`
-            ${rec.paused || rec.fail
-              ? html`<button class="btn task-resume" @click=${() => app.retryUpload(rec)}>${app.t(rec.file ? "resume" : "reselect")}</button>`
-              : html`<button class="btn task-pause" @click=${() => app.pauseUpload(rec)}>${app.t("pause")}</button>`}
-            <button class="btn task-cancel" @click=${() => app.cancelUpload(rec)}>${app.t("cancel")}</button>`}
+          ${rec.paused || rec.fail
+            ? html`<button class="btn task-resume" @click=${() => app.retryUpload(rec)}>${app.t(rec.file ? "resume" : "reselect")}</button>`
+            : html`<button class="btn task-pause" @click=${() => app.pauseUpload(rec)}>${app.t("pause")}</button>`}
+          <button class="btn task-cancel" @click=${() => app.cancelUpload(rec)}>${app.t("cancel")}</button>
         </div>
       </div>
     </div>
   </div>`;
+}
+
+function messageHeader(app: AppCtx, m: MsgDataT) {
+  return html`<span class="who">${m.sender.deviceName}</span>
+    ${m.sender.deviceId === app.self?.deviceId ? html`<span class="me">${app.t("me")}</span>` : nothing}
+    <time>${fmtTime(m.ts)}</time>`;
 }
 
 function renderMsg(app: AppCtx, m: MsgDataT, rec?: UploadRec): unknown {
@@ -238,10 +261,16 @@ function renderMsg(app: AppCtx, m: MsgDataT, rec?: UploadRec): unknown {
     const mobile = window.innerWidth <= 640;
     const delivery = app.delivery.get(m.id);
     const delBtn = delivery ? nothing : html`<button class="del-corner" title=${app.t("delete")} @click=${() => { if (app.debounceKey("del-" + m.id, 500)) app.deleteMsg(m.id); }}>${I_TRASH}</button>`;
-    const copyBtn = html`<button class="btn" @click=${() => { if (app.debounceKey("copy-" + m.id, 800)) app.copyText(m.text ?? ""); }}>${I_COPY}${app.t("copy")}</button>`;
-    const copyCodeBtn = html`<button class="btn" @click=${() => { if (app.debounceKey("copy-" + m.id, 800)) app.copyCode(m); }}>${I_COPY}${app.t("copy")}</button>`;
-    const downBtn = html`<a class="btn" href="${f?.url ?? "#"}" download @click=${(e: Event) => { if (!app.debounceKey("down-" + m.id, 800)) e.preventDefault(); }}>${I_DOWN}${app.t("download")}</a>`;
-    const head = html`<span class="who">${m.sender.deviceName}</span>${app.self && m.sender.deviceId === app.self.deviceId ? html`<span class="me">${app.t("me")}</span>` : ""}<time>${fmtTime(m.ts)}</time>`;
+    const copyBtn = html`<button class="btn feedback" @click=${(e: MouseEvent) => {
+      if (!app.debounceKey("copy-" + m.id, 800)) return;
+      const button = e.currentTarget as HTMLElement;
+      if (m.kind === "code") app.copyCode(m, button);
+      else app.copyText(m.text ?? "", button);
+    }}><span>${I_COPY}${app.t("copy")}</span><span class="done">✓ ${app.t("copied")}</span></button>`;
+    const downBtn = html`<a class="btn feedback" href="${f?.url ?? "#"}" download @click=${(e: MouseEvent) => {
+      if (!f?.url || !app.debounceKey("down-" + m.id, 800)) e.preventDefault();
+      else app.downloadRequested(e.currentTarget as HTMLElement);
+    }}><span>${I_DOWN}${app.t("download")}</span><span class="done">✓ ${app.t("requested")}</span></a>`;
 
     let content: unknown;
     switch (m.kind) {
@@ -255,19 +284,28 @@ function renderMsg(app: AppCtx, m: MsgDataT, rec?: UploadRec): unknown {
           ${delBtn}
         </div>`;
         break;
-      case "code":
-        content = html`<div class="card code">
-          <div class="code-head"><span class="lang">${m.code?.lang ?? "code"}</span></div>
-          <pre role="button" tabindex="0" aria-label=${app.t("pv_code")}
-            @keydown=${(e: KeyboardEvent) => {
-              if (e.key !== "Enter" && e.key !== " ") return;
-              e.preventDefault();
-              if (!e.repeat) (e.currentTarget as HTMLElement).click();
-            }}
-            @click=${() => { if (app.debounceKey("pv-" + m.id, 400)) app.openPreview("code", m); }}>${renderCode(m.code?.content ?? "", m.code?.lang ?? "ts")}</pre>
-          <div class="ops">${copyCodeBtn}</div>${delBtn}
-        </div>`;
+      case "code": {
+        const header = html`<div class="code-head"><span class="lang">${m.code?.lang ?? "code"}</span></div>`;
+        const code = html`<span class="code-content">${renderCode(m.code?.content ?? "", m.code?.lang ?? "ts")}</span>`;
+        const preview = () => {
+          if (app.debounceKey("pv-" + m.id, 400)) app.openPreview("code", m);
+        };
+        const onKey = (e: KeyboardEvent) => {
+          if (e.key !== "Enter" && e.key !== " ") return;
+          e.preventDefault();
+          if (!e.repeat) preview();
+        };
+        content = mobile
+          ? html`<div class="card code" role="button" tabindex="0" aria-label=${app.t("pv_code")} @keydown=${onKey} @click=${preview}>
+              ${header}<pre>${code}</pre>
+            </div>`
+          : html`<div class="card code">
+              ${header}
+              <pre role="button" tabindex="0" aria-label=${app.t("pv_code")} @keydown=${onKey} @click=${preview}>${code}</pre>
+              <div class="ops">${copyBtn}</div>${delBtn}
+            </div>`;
         break;
+      }
       case "image": {
         // 缩略图解码完成前保持占位外观（settling），完成后登记 readyThumbs 并淡入 —— 消除「占位→真实」闪白
         const url = f?.url ?? "";
@@ -285,7 +323,8 @@ function renderMsg(app: AppCtx, m: MsgDataT, rec?: UploadRec): unknown {
         const cover = m.file?.cover ?? app.videoCovers.get(m.id);
         // 视频封面（服务端已存图）同样要等解码完成再揭掉占位层；没封面时用 <video> 首帧兜底，不参与 settling
         const coverUrl = cover ?? "";
-        const settle = !!coverUrl && !app.readyThumbs.has(coverUrl);
+        // 本地取帧的 data URL 已经就绪，只有服务端封面会登记到 readyThumbs。
+        const settle = !!f?.cover && !app.readyThumbs.has(coverUrl);
         content = html`<div class="card video ${settle ? "settling" : ""}">
             <button type="button" class="vthumb" aria-label=${app.t("pv_video") + " " + (f?.name ?? "")}
               @click=${() => { if (app.debounceKey("pv-" + m.id, 400)) app.openPreview("video", m); }}>
@@ -312,7 +351,7 @@ function renderMsg(app: AppCtx, m: MsgDataT, rec?: UploadRec): unknown {
         content = html`<div class="card file">
             <div class="file">
               <span class="ic">${I_FILE}</span>
-              <div class="meta">${fileLabel(f?.name, app.t("file_name"))}<span class="sub">${f ? `${fmtSize(f.size)} · ${fmtType(app.lang, f.name, f.mime)}` : ""}</span></div>
+              <div class="meta">${fileLabel(f?.name, app.t("file_name"), true)}<span class="sub">${f ? `${fmtSize(f.size)} · ${fmtType(app.lang, f.name, f.mime)}` : ""}</span></div>
             </div>
             <div class="ops">${downBtn}</div>${delBtn}
           </div>`;
@@ -322,7 +361,7 @@ function renderMsg(app: AppCtx, m: MsgDataT, rec?: UploadRec): unknown {
     return html`<div class="msg ${app.delBubble?.id === m.id ? "del-selected" : ""}" data-id="${m.id}" @contextmenu=${(e: Event) => { if (window.innerWidth <= 640) e.preventDefault(); }}>
       <div class="avatar">${(m.sender.deviceName[0] ?? "?").toUpperCase()}</div>
       <div class="body">
-        <div class="head">${head}
+          <div class="head">${messageHeader(app, m)}
           ${delivery === "failed" ? html`<button class="retry-send" @click=${() => app.retryMessage(m.id)}>${app.t("send_retry")}</button>`
             : delivery === "sending" ? app.t("sending") : nothing}
         </div>

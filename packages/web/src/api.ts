@@ -175,6 +175,12 @@ export async function apiUploadComplete(uploadId: string, size = 0, signal?: Abo
   throw lastErr instanceof Error ? lastErr : new Error("上传完成失败");
 }
 
+class DirectUploadError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 /** 小文件直接上传：一次 POST 整个文件，跳过分片（消除「上传前等待」） */
 export async function apiUploadDirect(file: File, device: import("@filesyncex/protocol").DeviceInfoT, coverKey?: string, fingerprint?: string, msgId?: string,
   progress?: (sent: number, total: number) => void, finishing?: () => void, signal?: AbortSignal): Promise<UploadCompleteResT> {
@@ -194,9 +200,11 @@ export async function apiUploadDirect(file: File, device: import("@filesyncex/pr
     xhr.upload.onload = () => finishing?.();
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300 && xhr.response?.ok) resolve(xhr.response);
-      else reject(new Error(xhr.response?.error ?? "上传失败"));
+      else reject(new DirectUploadError(xhr.status, xhr.response?.error || "HTTP " + xhr.status));
     };
-    xhr.onerror = xhr.onabort = xhr.ontimeout = () => reject(new Error("上传中断"));
+    xhr.onerror = () => reject(new DirectUploadError(0, "网络连接中断"));
+    xhr.ontimeout = () => reject(new DirectUploadError(0, "上传超时"));
+    xhr.onabort = () => reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
     const abort = () => xhr.abort();
     signal?.throwIfAborted();
     signal?.addEventListener("abort", abort, { once: true });
@@ -273,7 +281,34 @@ export async function uploadFile(
   onPhase?.("preparing");
   if (file.size <= limits.directUpload) {
     onPhase?.("uploading");
-    return transfer(signal, () => apiUploadDirect(file, getDevice(), coverKey, undefined, msgId, onProgress, () => onPhase?.("finishing"), signal));
+    const device = getDevice();
+    let body = file;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await transfer(signal, () => apiUploadDirect(body, device, coverKey, undefined, msgId,
+          onProgress, () => onPhase?.("finishing"), signal));
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!(error instanceof DirectUploadError)) throw error;
+        // 代理的单次请求上限可能比服务器直传阈值更低。
+        if (error.status === 413 && file.size > limits.chunkSizeMin) {
+          onPhase?.("preparing");
+          onProgress?.(0, file.size);
+          break;
+        }
+        // 响应可能在落盘后丢失，仅在可复用消息 ID 时重试一次。
+        if (error.status !== 0 || attempt > 0 || !msgId) throw error;
+        await retryDelay(500, signal);
+        // 部分手机文件提供方无法直接发送文件句柄。仅在失败后对小文件创建内存副本。
+        if (file.size <= FALLBACK_LIMITS.directUpload) {
+          const bytes = await file.arrayBuffer();
+          if (bytes.byteLength !== file.size) throw new DOMException("Incomplete file", "NotReadableError");
+          body = new File([bytes], file.name, { type: file.type, lastModified: file.lastModified });
+        }
+        onPhase?.("uploading");
+        onProgress?.(0, file.size);
+      }
+    }
   }
 
   const fp = await fileFingerprint(file);

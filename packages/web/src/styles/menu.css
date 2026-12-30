@@ -1,16 +1,29 @@
 .del-bubble { --bubble-bg: var(--bg); position: fixed; z-index: 700; width: 200px; box-sizing: border-box; background: var(--bubble-bg); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); padding: 12px; animation: dbIn .16s ease; }
-@keyframes dbIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
-.del-bubble.text-actions { display: flex; padding: 5px; --bubble-bg: var(--surface); height: 56px; }
+.del-bubble { transform-origin: var(--arrow) 0; }
+.del-bubble.above { transform-origin: var(--arrow) 100%; }
+@keyframes dbIn { from { opacity: 0; transform: scale(.96); } to { opacity: 1; transform: none; } }
+.del-bubble.text-actions { padding: 5px; --bubble-bg: var(--surface); }
+.menu-info {
+  display: flex; align-items: baseline; gap: 8px; padding: 8px; max-height: 80px;
+  box-sizing: border-box; overflow-y: auto; overscroll-behavior: contain;
+  border-bottom: 1px solid var(--line); font-size: 13px; line-height: 1.5;
+}
+.menu-info span { flex: 1; overflow-wrap: anywhere; }
+.menu-info small { flex: none; color: var(--muted); }
+.menu-actions { display: flex; }
+.two-rows .menu-actions { display: grid; grid-template-columns: repeat(2, 1fr); }
+.two-rows button:nth-child(odd)::before { display: none; }
 .text-actions button {
-  flex: 1; display: flex; align-items: center; justify-content: center; gap: 7px;
+  flex: 1; display: flex; align-items: center; justify-content: center; gap: 5px; height: 44px; padding: 0 3px; min-width: 0;
   color: var(--primary-text); background: transparent; border: 0; border-radius: var(--button-radius);
-  font: 600 15px var(--mono); cursor: pointer;
+  font: 600 clamp(12px, 3.6vw, 14px)/1.2 var(--mono); cursor: pointer;
 }
 .text-actions button:active { background: var(--surface-2); }
 .text-actions button.remove { color: var(--pink); }
-.text-actions svg { width: 18px; height: 18px; }
+.text-actions svg { width: 17px; height: 17px; flex: none; }
+@media (max-width: 360px) { .text-actions button { gap: 3px; padding: 2px; } }
 .text-actions button + button { position: relative; }
-.text-actions button + button::before { content: ""; position: absolute; left: 0; height: 20px; border-left: 1px solid var(--line); }
+.text-actions button + button::before { content: ""; position: absolute; left: 0; height: 17px; opacity: .65; border-left: 1px solid var(--line); }
 .del-bubble .db-text { font-size: 13px; color: var(--ink); text-align: center; margin-bottom: 10px; }
 .del-bubble .db-ops { display: flex; gap: 8px; }
 .del-bubble .db-ops .btn { flex: 1; padding: 8px 0; font-size: 13px; justify-content: center; }

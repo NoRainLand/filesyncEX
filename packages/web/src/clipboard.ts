@@ -60,9 +60,14 @@ export async function copyToClipboard(text: string, instruction: string, closeLa
   return false;
 }
 
+export function canCopyImage(): boolean {
+  return window.isSecureContext && typeof navigator.clipboard?.write === "function" &&
+    typeof window.ClipboardItem === "function" && (ClipboardItem.supports?.("image/png") ?? true);
+}
+
 /** 在手势回调中立即提交 ClipboardItem，异步准备 PNG 以兼容 Safari。 */
 export async function copyImage(url: string): Promise<boolean> {
-  if (!window.isSecureContext || !navigator.clipboard?.write || !window.ClipboardItem) return false;
+  if (!canCopyImage()) return false;
   async function png() {
     const response = await fetch(url);
     if (!response.ok) throw Error("Image unavailable");

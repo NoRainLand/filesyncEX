@@ -22,6 +22,12 @@
   /* 移动端：屏蔽原生长按（文字选取 / 图片长按菜单 / 系统 contextmenu） */
   .msg, .msg * { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   .card.text .bubble { padding: 14px; }
+  /* 手机端由整张代码卡片接收手势，避免长按命中高亮文字。 */
+  .card.code { cursor: pointer; -webkit-tap-highlight-color: transparent; outline-offset: -3px; }
+  .card.code > :is(.code-head, pre) { pointer-events: none; }
+  .card.code .code-head { border-bottom: 0; padding: 12px 14px 0; }
+  .card.code .code-head .lang { top: 0; }
+  .card.code pre { padding-top: 6px; }
   .card.audio .ap { padding-right: 14px; }
   .card.audio .wave { min-width: 0; }
   .card.audio .wave i.bar { flex: 1 1 0; min-width: 0; }
@@ -36,7 +42,7 @@
   /* 移动端底部输入条：{} 压输入框右上角，输入框让位 */
   .composer-inner { position: relative; }
   .composer-inner .bracebtn { position: absolute; top: 0; right: 48px; z-index: 5; width: 40px; height: 40px; }
-  .composer input { padding: 9px 48px 9px 14px; }
+  .composer input { padding: 9px 48px 9px 14px; height: 40px; box-sizing: border-box; }
   .composer input, .panel .field, .composer .code-editor textarea { font-size: 16px; }
   /* 代码模式：隐藏附件+文本输入，发送按钮压输入行右上角；代码编辑器在输入条上方悬浮 */
   footer.composer.code-mode .addbtn,
@@ -63,10 +69,6 @@
   .viewer .vfoot { padding: 12px 16px calc(14px + env(safe-area-inset-bottom, 0px)); }
   .toasts { bottom: calc(120px + env(safe-area-inset-bottom, 0px)); }
 }
-
-/* ---------- 减弱动效（prefers-reduced-motion）----------
-   无障碍：系统开启「减少动态效果」时，把界面动效降到最低（toast 淡入淡出、弹窗缩放、预览、长按浮起、
-   频谱/连接点常驻动画等），只保留极短的过渡以维持状态变化可见。上传进度环是真实进度反馈（非装饰），故不在此列。 */
 
 /* 隔离位移产生的溢出，拖动时滚动范围和虚拟列表占位高度保持稳定。 */
 .pull-clip { overflow: clip; }
